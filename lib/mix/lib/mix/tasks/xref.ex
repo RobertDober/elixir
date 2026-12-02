@@ -63,49 +63,52 @@ defmodule Mix.Tasks.Xref do
   Whenever you find a compile-time dependency, such as `lib/a.ex` pointing
   to `lib/b.ex`, there are two ways to remove them:
 
-    1. Run `mix xref trace lib/a.ex` to understand where and how `lib/a.ex`
+    1. Run `mix xref explain lib/b.ex` to understand exactly who calls into
+       it and which other modules it calls
+
+    2. Run `mix xref trace lib/a.ex` to understand where and how `lib/a.ex`
        depends on `lib/b.ex` at compile time and address it
 
-    2. Or run `mix xref trace lib/b.ex` and make sure it does not depend on
-       any other module in your project because a compile dependency makes
-       those runtime dependencies also compile time by transitivity
+    3. Alternatively, run `mix xref trace lib/b.ex` and make sure it does
+       not depend on any other module in your project because a compile
+       dependency makes those runtime dependencies also compile time by transitivity
 
-  We outline all options for `mix xref trace` and the types of dependencies
-  over the following sections.
+  We outline all options for `mix xref explain` and `mix xref trace` and
+  the types of dependencies over the following sections.
 
   If you don't have compile cycles in your project, that's a good beginning,
   but you want to avoid any compile-connected dependencies in general, as they
   may become cycles in the future. To verify the general health of your project,
   you may run:
 
-      $ mix xref graph --format stats --label compile-connected
+      $ mix xref graph --format stats
 
   This command will show general information about the project, but focus on
-  compile-connected dependencies. In the stats, you will see the following report:
+  compile-connected dependencies. At the bottom, you may see the following report:
 
-      Top 10 files with most incoming dependencies:
-        * lib/livebook_web.ex (97)
-        * lib/livebook/config.ex (3)
-        * proto/lib/livebook_proto/deployment_group.pb.ex (2)
-        * lib/livebook_web/plugs/memory_provider.ex (2)
-        * proto/lib/livebook_proto/user_connected.pb.ex (1)
+      Top 10 compile-connected files with most transitive dependencies:
+        * lib/livebook/utils.ex (29 transitive dependencies, 1 compile-time dependent)
+        * lib/livebook/live_markdown.ex (29 transitive dependencies, 1 compile-time dependent)
+        * lib/livebook/config.ex (29 transitive dependencies, 1 compile-time dependent)
 
-  You can see the first file, "lib/livebook_web.ex", is depended on by 97
-  other files and, because we are using compile-connected, it also means
-  that "lib/livebook_web.ex" itself has its own dependencies. We can find
-  which files depend on "lib/livebook_web.ex" at compile time like this:
+  You can see the first file, "lib/livebook/utils.ex", is depended on at
+  compile-time, and depends on several other dependencies. If any of those
+  transitive dependencies change, the compile-time dependents will have to
+  recompile too. Use `mix xref explain lib/livebook/utils.ex` to understand
+  these relationships and explore next steps.
 
-      $ mix xref graph --sink lib/livebook_web.ex --label compile --only-nodes
+  Finally, this task also provides low-level access to the underlying dependency
+  graph. For example, you can list all files that depend on a given file at
+  compile-time with:
 
-  And you can find the files lib/livebook_web.ex depends on like this:
+      $ mix xref graph --sink lib/livebook/utils.ex --label compile --only-nodes
 
-      $ mix xref graph --source lib/livebook_web.ex --only-nodes
+  And you can find the files lib/livebook/utils.ex depends on like this:
 
-  The trouble here is precisely that, if any of the files in the latter
-  command changes, all of the files in the first command will be recompiled,
-  because compile time dependencies are transitive. As we did with cycles,
-  you can use `mix xref trace` to understand why and how these dependencies
-  exist.
+      $ mix xref graph --source lib/livebook/utils.ex --only-nodes
+
+  Let's explore dependency types next and then learn what which
+  `mix xref` command does in detail.
 
   ### Dependency types
 
@@ -154,8 +157,31 @@ defmodule Mix.Tasks.Xref do
   to be compiled when the callee changes, unless there is a transitive
   compile or an outdated export time dependency between them.
 
-  Over the next sections, we will explain what which `mix xref` command
-  does in detail.
+  ## mix xref explain FILE
+
+  Lists the files that depend on the given file at compile time and
+  the files the given file depends on. It is typically used on the
+  compile-connected files reported by `mix xref graph --format stats`,
+  to understand which files are recompiled because of them and why.
+  This mode is available since v1.21.0. Example:
+
+      $ mix xref explain lib/b.ex
+      lib/b.ex has 1 compile-time dependent and 4 transitive dependencies.
+
+      Compile-time dependents:
+        * lib/a.ex
+
+      Direct dependencies of lib/b.ex (and the transitive dependencies of each):
+        * lib/a.ex (4)
+        * lib/c.ex (2)
+        * lib/e.ex (0)
+
+  Each compile-time dependent is recompiled whenever the given file or any
+  of its transitive dependencies changes. In the example above, `lib/a.ex`
+  is recompiled whenever `lib/b.ex` or any of the four files it depends on,
+  directly or indirectly, changes. The number next to each direct dependency
+  is its own number of transitive dependencies, which helps finding the
+  dependencies to remove first.
 
   ## mix xref trace FILE
 
@@ -250,6 +276,11 @@ defmodule Mix.Tasks.Xref do
     * `--min-cycle-label` - controls the minimum number of dependencies
       with the given `--label` on a cycle
 
+    * `--min-transitive-dependencies` - controls the minimum number of
+      transitive dependencies a file must have for compile-time dependencies
+      on it to be considered compile-connected. It requires `--label compile-connected`
+      and defaults to 1
+
     * `--format` - can be set to one of:
 
       * `pretty` - prints the graph to the terminal using Unicode characters.
@@ -259,7 +290,8 @@ defmodule Mix.Tasks.Xref do
       * `plain` - the same as pretty except ASCII characters are used instead of
         Unicode characters. This is the default on Windows;
 
-      * `stats` - prints general statistics about the graph;
+      * `stats` - prints general statistics about the graph, including the
+        compile-connected files with most transitive dependencies;
 
       * `cycles` - prints all strongly connected cycles in the graph;
 
@@ -408,12 +440,50 @@ defmodule Mix.Tasks.Xref do
 
       $ mix xref graph --format cycles --label compile-connected
 
+  ### Continuous integration checks
+
+  Once you have addressed the cycles and the compile-connected dependencies
+  in your project, you can use `--fail-above` to keep new ones from being
+  introduced, for example by running the commands below in your continuous
+  integration server:
+
+      $ mix xref graph --format cycles --label compile-connected --fail-above 0
+      $ mix xref graph --label compile-connected --fail-above 0
+
+  The first one fails if there is any cycle with a compile-time dependency,
+  the second one if there is any compile-connected dependency.
+
+  In practice, not all compile-connected dependencies are a problem. For
+  example, many files may depend at compile-time on a file that only depends
+  on a small helper, which rarely changes. Instead of raising the threshold
+  given to `--fail-above`, you can leave those dependencies out of the check
+  in three different ways:
+
+    * `--exclude lib/helper.ex` removes the given file from the graph,
+      alongside all dependencies from and to it
+
+    * `--group lib/schema.ex,lib/helper.ex` treats the given files as a
+      single one. Dependencies between them are ignored and, if they do not
+      depend on any other file, compile-time dependencies on them are no
+      longer compile-connected
+
+    * `--min-transitive-dependencies 5` only considers the compile-time
+      dependencies on files with at least 5 transitive dependencies,
+      without having to list any file:
+
+          $ mix xref graph --label compile-connected --min-transitive-dependencies 5 --fail-above 0
+
+      To choose the value, `mix xref graph --format stats` lists the
+      compile-connected files with most transitive dependencies and
+      `mix xref explain FILE` shows the number for a given file
+
   ## Shared options
 
   Those options are shared across all modes:
 
     * `--fail-above` - generates a failure if the relevant metric is above the
-      given threshold. Applies to all modes except `mix xref graph --format stats`.
+      given threshold. Applies to all modes except `mix xref graph --format stats`
+      and `mix xref explain`.
 
     * `--include-siblings` - includes dependencies that have `:in_umbrella` set
       to true in the current project in the reports. This can be used to find
@@ -447,6 +517,7 @@ defmodule Mix.Tasks.Xref do
     source: :keep,
     min_cycle_size: :integer,
     min_cycle_label: :integer,
+    min_transitive_dependencies: :integer,
     output: :string
   ]
 
@@ -468,6 +539,9 @@ defmodule Mix.Tasks.Xref do
 
       ["graph"] ->
         handle_graph(opts)
+
+      ["explain", file] ->
+        handle_explain(file, opts)
 
       # TODO: Remove on v2.0
       ["deprecated"] ->
@@ -675,10 +749,80 @@ defmodule Mix.Tasks.Xref do
   defp handle_graph(opts) do
     label = label_filter(opts[:label])
 
+    if min = opts[:min_transitive_dependencies] do
+      if label != :compile_connected do
+        Mix.raise("--min-transitive-dependencies requires --label compile-connected")
+      end
+
+      if min <= 0 do
+        Mix.raise("--min-transitive-dependencies must be greater than 0")
+      end
+    end
+
     {direct_filter, transitive_filter} =
       if opts[:only_direct], do: {label, :all}, else: {:all, label}
 
     write_graph(file_references(direct_filter, opts), transitive_filter, opts)
+  end
+
+  ## Explain
+
+  defp handle_explain(file, opts) do
+    references = file_references(:all, opts)
+
+    if not is_map_key(references, file) do
+      Mix.raise("File could not be found: #{file}")
+    end
+
+    shell = Mix.shell()
+
+    dependents =
+      Enum.sort(for {dependent, deps} <- references, {^file, :compile} <- deps, do: dependent)
+
+    {transitive, dependencies} =
+      with_digraph(references, fn graph ->
+        dependencies =
+          references
+          |> Map.fetch!(file)
+          |> Enum.map(fn {dependency, _type} ->
+            {count_transitive(graph, dependency), dependency}
+          end)
+          |> Enum.sort(:desc)
+
+        {count_transitive(graph, file), dependencies}
+      end)
+
+    dependents_count =
+      pluralize(length(dependents), "compile-time dependent", "compile-time dependents")
+
+    transitive_count = pluralize(transitive, "transitive dependency", "transitive dependencies")
+    shell.info("#{file} has #{dependents_count} and #{transitive_count}.")
+
+    if dependents != [] do
+      shell.info("\nCompile-time dependents:")
+      for dependent <- dependents, do: shell.info("  * #{dependent}")
+    end
+
+    if dependencies != [] do
+      shell.info("\nDirect dependencies of #{file} (and the transitive dependencies of each):")
+      for {count, dependency} <- dependencies, do: shell.info("  * #{dependency} (#{count})")
+    end
+
+    if dependents != [] and dependencies != [] do
+      shell.info("""
+
+      Each compile-time dependent is recompiled whenever #{file} or any of its
+      transitive dependencies changes. To avoid it, you can either:
+
+        1. Run "mix xref trace DEPENDENT --label compile" to find where a dependent
+           depends on #{file} at compile time and remove that dependency
+
+        2. Remove dependencies from #{file}, starting with the direct dependencies
+           with most transitive dependencies\
+      """)
+    end
+
+    :ok
   end
 
   ## Callers
@@ -1069,10 +1213,15 @@ defmodule Mix.Tasks.Xref do
   end
 
   defp sink_tree(file_references, keys) do
-    file_references
-    |> invert_references()
-    |> source_tree(keys)
-    |> invert_references()
+    tree =
+      file_references
+      |> invert_references()
+      |> source_tree(keys)
+      |> invert_references()
+
+    # Sinks without references inside the tree are not
+    # keys after inverting, so we add them back as nodes
+    Enum.reduce(keys, tree, &Map.put_new(&2, &1, []))
   end
 
   defp invert_references(file_references) do
@@ -1085,7 +1234,7 @@ defmodule Mix.Tasks.Xref do
 
   defp roots_and_callback(file_references, filter, sources, sinks, opts) do
     # Filter according to non direct label
-    file_references = transitive_filter(file_references, filter)
+    file_references = transitive_filter(file_references, filter, opts)
 
     # If a label is given, remove empty root nodes
     file_references =
@@ -1117,18 +1266,30 @@ defmodule Mix.Tasks.Xref do
     Enum.reduce(file_references, 0, fn {_, refs}, total -> total + length(refs) end)
   end
 
-  defp transitive_filter_fn(file_references, :compile_connected),
-    do: fn {key, type} ->
-      type == :compile and match?([_ | _], file_references[key] || [])
-    end
+  defp transitive_filter_fn(file_references, :compile_connected, opts) do
+    if min = opts[:min_transitive_dependencies] do
+      # Only files with compile-time dependents can be compile-connected,
+      # so we only compute the transitive dependencies of those
+      files = for {_file, deps} <- file_references, {dep, :compile} <- deps, uniq: true, do: dep
 
-  defp transitive_filter_fn(_file_references, filter),
+      connected =
+        with_digraph(file_references, fn graph ->
+          for file <- files, count_transitive(graph, file) >= min, into: MapSet.new(), do: file
+        end)
+
+      fn {key, type} -> type == :compile and MapSet.member?(connected, key) end
+    else
+      fn {key, type} -> type == :compile and match?([_ | _], file_references[key] || []) end
+    end
+  end
+
+  defp transitive_filter_fn(_file_references, filter, _opts),
     do: fn {_key, type} -> type == filter end
 
-  defp transitive_filter(file_references, :all), do: file_references
+  defp transitive_filter(file_references, :all, _opts), do: file_references
 
-  defp transitive_filter(file_references, filter) do
-    filter_fn = transitive_filter_fn(file_references, filter)
+  defp transitive_filter(file_references, filter, opts) do
+    filter_fn = transitive_filter_fn(file_references, filter, opts)
 
     for {key, children} <- file_references,
         into: %{},
@@ -1152,9 +1313,11 @@ defmodule Mix.Tasks.Xref do
       shell.info("Runtime dependencies: #{counters.nil} (edges)")
       shell.info("Cycles: #{length(cycles(graph, filter, opts))}")
 
+      filter_fn = transitive_filter_fn(references, filter, opts)
+
       outgoing =
         references
-        |> Enum.map(fn {file, _} -> {out_stats_filter(references, graph, file, filter), file} end)
+        |> Enum.map(fn {file, _} -> {out_stats_filter(graph, file, filter, filter_fn), file} end)
         |> Enum.sort(:desc)
         |> Enum.take(10)
 
@@ -1163,20 +1326,60 @@ defmodule Mix.Tasks.Xref do
 
       incoming =
         references
-        |> Enum.map(fn {file, _} -> {in_stats_filter(references, graph, file, filter), file} end)
+        |> Enum.map(fn {file, _} -> {in_stats_filter(graph, file, filter, filter_fn), file} end)
         |> Enum.sort(:desc)
         |> Enum.take(10)
 
       shell.info("\nTop #{length(incoming)} files with most incoming dependencies:")
       for {count, file} <- incoming, do: shell.info("  * #{file} (#{count})")
+
+      compile_connected_fn = transitive_filter_fn(references, :compile_connected, opts)
+
+      # Maps each compile-connected file to the number
+      # of files that depend on it at compile time
+      compile_connected =
+        for {_file, deps} <- references,
+            {dep, _type} = pair <- deps,
+            compile_connected_fn.(pair),
+            reduce: %{} do
+          acc -> Map.update(acc, dep, 1, &(&1 + 1))
+        end
+
+      transitive =
+        compile_connected
+        |> Enum.map(fn {file, dependents} ->
+          {count_transitive(graph, file), dependents, file}
+        end)
+        |> Enum.sort(:desc)
+        |> Enum.take(10)
+
+      if transitive == [] do
+        shell.info("\nNo compile-connected files found")
+      else
+        shell.info(
+          "\nTop #{length(transitive)} compile-connected files with most transitive dependencies:"
+        )
+
+        for {count, dependents, file} <- transitive do
+          count = pluralize(count, "transitive dependency", "transitive dependencies")
+          dependents = pluralize(dependents, "compile-time dependent", "compile-time dependents")
+          shell.info("  * #{file} (#{count}, #{dependents})")
+        end
+      end
     end)
   end
 
-  defp out_stats_filter(_references, graph, file, :all), do: :digraph.out_degree(graph, file)
+  defp count_transitive(graph, file) do
+    length(:digraph_utils.reachable([file], graph)) - 1
+  end
 
-  defp out_stats_filter(references, graph, file, filter) do
-    filter_fn = transitive_filter_fn(references, filter)
+  defp pluralize(0, _singular, plural), do: "no #{plural}"
+  defp pluralize(1, singular, _plural), do: "1 #{singular}"
+  defp pluralize(count, _singular, plural), do: "#{count} #{plural}"
 
+  defp out_stats_filter(graph, file, :all, _filter_fn), do: :digraph.out_degree(graph, file)
+
+  defp out_stats_filter(graph, file, _filter, filter_fn) do
     graph
     |> :digraph.out_neighbours(file)
     |> Enum.count(fn v ->
@@ -1185,11 +1388,9 @@ defmodule Mix.Tasks.Xref do
     end)
   end
 
-  defp in_stats_filter(_references, graph, file, :all), do: :digraph.in_degree(graph, file)
+  defp in_stats_filter(graph, file, :all, _filter_fn), do: :digraph.in_degree(graph, file)
 
-  defp in_stats_filter(references, graph, file, filter) do
-    filter_fn = transitive_filter_fn(references, filter)
-
+  defp in_stats_filter(graph, file, _filter, filter_fn) do
     graph
     |> :digraph.in_neighbours(file)
     |> Enum.count(fn v ->

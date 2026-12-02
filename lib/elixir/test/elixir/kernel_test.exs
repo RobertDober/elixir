@@ -184,9 +184,14 @@ defmodule KernelTest do
 
     user = struct(User, name: "meg")
     assert user == %User{name: "meg"}
+    assert struct(user, name: "meg") == user
     assert struct(user, %{name: "meg"}) == user
+    assert struct(User, %{name: "meg"}) == user
+    assert struct(User, %{"name" => "meg"}) == %User{}
 
     assert struct(user, unknown: "key") == user
+    assert struct(user, %{unknown: "key"}) == user
+    assert struct(user, name: "john") == %User{name: "john"}
     assert struct(user, %{name: "john"}) == %User{name: "john"}
     assert struct(user, name: "other", __struct__: Post) == %User{name: "other"}
   end
@@ -201,8 +206,38 @@ defmodule KernelTest do
       struct!(user, unknown: "key")
     end
 
+    assert struct!(user, name: "john") == %User{name: "john"}
     assert struct!(user, %{name: "john"}) == %User{name: "john"}
+    assert struct!(User, %{name: "john"}) == %User{name: "john"}
+
+    assert_raise KeyError, fn ->
+      struct!(user, %{unknown: "key"})
+    end
+
     assert struct!(user, name: "other", __struct__: Post) == %User{name: "other"}
+  end
+
+  test "struct/2 and struct!/2 with non-keyword and non-map fields (deprecated)" do
+    user = %User{name: "meg"}
+    fields = fn name -> MapSet.new(name: name) end
+    message = "as fields to struct/2 is deprecated"
+    message! = "as fields to struct!/2 is deprecated"
+
+    assert ExUnit.CaptureIO.capture_io(:stderr, fn ->
+             assert struct(User, fields.("meg")) == user
+           end) =~ message
+
+    assert ExUnit.CaptureIO.capture_io(:stderr, fn ->
+             assert struct(user, fields.("john")) == %User{name: "john"}
+           end) =~ message
+
+    assert ExUnit.CaptureIO.capture_io(:stderr, fn ->
+             assert struct!(User, fields.("meg")) == user
+           end) =~ message!
+
+    assert ExUnit.CaptureIO.capture_io(:stderr, fn ->
+             assert struct!(user, fields.("john")) == %User{name: "john"}
+           end) =~ message!
   end
 
   test "if/2 with invalid keys" do
@@ -622,6 +657,34 @@ defmodule KernelTest do
       invalid = 1.0
       refute case_in(5, invalid..9//1)
       refute case_in(5, 9..invalid//-1)
+    end
+
+    def outside_range(x, first, last) when x not in first..last//1, do: true
+    def outside_range(_x, _first, _last), do: false
+
+    def outside_range(x, first, last, step) when x not in first..last//step, do: true
+    def outside_range(_x, _first, _last, _step), do: false
+
+    def in_range_or(x, first, last, step, fallback)
+        when x in first..last//step or fallback,
+        do: true
+
+    def in_range_or(_x, _first, _last, _step, _fallback), do: false
+
+    test "invalid ranges fail under not and or in guards" do
+      assert outside_range(2.0, 1, 3)
+      refute outside_range(2, nil, 3)
+      refute outside_range(2, 1, 3.0)
+      refute outside_range(2.0, nil, 3)
+
+      assert outside_range(2.0, 1, 3, 1)
+      assert outside_range(2, 1, 3, 2)
+      refute outside_range(2, 1, 3, 0)
+      refute outside_range(4, 1, 3, 1.5)
+
+      assert in_range_or(4, 1, 3, 1, true)
+      refute in_range_or(2, nil, 3, 1, true)
+      refute in_range_or(4, 1, 3, 0, true)
     end
 
     def map_dot(map) when map.field, do: true
@@ -1156,13 +1219,28 @@ defmodule KernelTest do
     end
 
     test "pop_in/1,2 with nils" do
+      users = a_nil()
+      assert pop_in(users[:john]) == {nil, nil}
+      assert pop_in(users[:john][:age]) == {nil, nil}
+      assert pop_in(users, [:john]) == {nil, nil}
+      assert pop_in(users, [:john, :age]) == {nil, nil}
+
       users = %{"john" => nil, "meg" => %{age: 23}}
-      assert pop_in(users["john"][:age]) == {nil, %{"meg" => %{age: 23}}}
-      assert pop_in(users, ["john", :age]) == {nil, %{"meg" => %{age: 23}}}
+      assert pop_in(users["john"]) == {nil, %{"meg" => %{age: 23}}}
+      assert pop_in(users, ["john"]) == {nil, %{"meg" => %{age: 23}}}
+      assert pop_in(users["john"][:age]) == {nil, users}
+      assert pop_in(users, ["john", :age]) == {nil, users}
+      assert pop_in(users["john"][:profile][:age]) == {nil, users}
+      assert pop_in(users, ["john", :profile, :age]) == {nil, users}
+      assert pop_in(users["bob"][:profile][:age]) == {nil, users}
+      assert pop_in(users, ["bob", :profile, :age]) == {nil, users}
 
       users = %{john: nil, meg: %{age: 23}}
-      assert pop_in(users.john[:age]) == {nil, %{john: nil, meg: %{age: 23}}}
-      assert pop_in(users, [:john, :age]) == {nil, %{meg: %{age: 23}}}
+      assert pop_in(users.john[:age]) == {nil, users}
+      assert pop_in(users.john[:profile][:age]) == {nil, users}
+      assert pop_in(users, [:john, :age]) == {nil, users}
+      assert pop_in(users, [Access.key(:john), :age]) == {nil, users}
+      assert pop_in(users, [Access.key(:john), :profile, :age]) == {nil, users}
     end
 
     test "with dynamic paths" do
@@ -1199,6 +1277,7 @@ defmodule KernelTest do
           case next.(current) do
             {get, update} -> {get, List.replace_at(data, index, update)}
             :pop -> {current, List.delete_at(data, index)}
+            :skip -> {current, data}
           end
       end
     end
@@ -1238,6 +1317,14 @@ defmodule KernelTest do
   end
 
   describe "destructure" do
+    test "rejects a top-level cons pattern" do
+      assert_raise ArgumentError,
+                   "destructure/2 does not support a tail in the left-hand list",
+                   fn ->
+                     Macro.expand_once(quote(do: destructure([a, b | tail], [1, 2, 3])), __ENV__)
+                   end
+    end
+
     test "less args" do
       destructure [x, y, z], [1, 2, 3, 4, 5]
       assert x == 1

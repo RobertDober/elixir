@@ -238,10 +238,17 @@ defmodule IO.ANSI.Docs do
 
   defp write_heading(heading, rest, text, indent, options) do
     write_text(text, indent, options)
-    write(:doc_headings, heading, options)
+    write(:doc_headings, strip_heading_ial(heading), options)
     newline_after_block(options)
     process(rest, [], "", options)
   end
+
+  # Removes inline attribute lists, such as {: .warning}, from the end of headings
+  defp strip_heading_ial("#" <> _ = heading) do
+    Regex.replace(~r/\s*\{:\s+[^}]+\}\z/, heading, "")
+  end
+
+  defp strip_heading_ial(line), do: line
 
   ### Quotes
 
@@ -262,7 +269,7 @@ defmodule IO.ANSI.Docs do
 
   defp write_quote(lines, indent, options, no_wrap) do
     lines
-    |> Enum.map(&String.trim/1)
+    |> Enum.map(&(&1 |> String.trim() |> strip_heading_ial()))
     |> Enum.reverse()
     |> write_lines(
       indent,
@@ -374,7 +381,7 @@ defmodule IO.ANSI.Docs do
     |> String.split(@spaces)
     |> write_with_wrap(options[:width] - byte_size(indent), indent, no_wrap, prefix)
 
-    if !no_wrap, do: newline_after_block(options)
+    unless no_wrap, do: newline_after_block(options)
   end
 
   defp format_text(text, options) do
@@ -471,7 +478,7 @@ defmodule IO.ANSI.Docs do
     do: cols ++ List.duplicate({"", 0}, col_count - length(cols))
 
   defp max_column_widths(cols, widths),
-    do: Enum.zip(cols, widths) |> Enum.map(fn {a, b} -> max(a, b) end)
+    do: Enum.zip_with(cols, widths, &max/2)
 
   # If second line is heading separator, use the heading style on the first
   defp render_table([first, second | rest], widths, options) do

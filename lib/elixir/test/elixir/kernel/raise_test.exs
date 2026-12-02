@@ -264,6 +264,26 @@ defmodule Kernel.RaiseTest do
       assert result
     end
 
+    defmodule OwnError do
+      defexception message: "own error"
+
+      def rescue_own(fun) do
+        try do
+          fun.()
+        rescue
+          __MODULE__ -> :mine
+        end
+      end
+    end
+
+    test "rescues the current exception module" do
+      assert OwnError.rescue_own(fn -> raise OwnError end) == :mine
+
+      assert_raise RuntimeError, "other error", fn ->
+        OwnError.rescue_own(fn -> raise "other error" end)
+      end
+    end
+
     test "catch-all variable" do
       result =
         try do
@@ -597,5 +617,19 @@ defmodule Kernel.RaiseTest do
     assert result ==
              "function DoNotExist.for_sure/0 is undefined (module DoNotExist is not available). " <>
                "Make sure the module name is correct and has been specified in full (or that an alias has been defined)"
+  end
+
+  test "__STACKTRACE__ in a guard inside a catch body" do
+    result =
+      try do
+        throw(:ok)
+      catch
+        value ->
+          case value do
+            result when is_list(__STACKTRACE__) -> result
+          end
+      end
+
+    assert result == :ok
   end
 end

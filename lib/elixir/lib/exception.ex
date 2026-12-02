@@ -1756,7 +1756,7 @@ defmodule UndefinedFunctionError do
 
   defp hint(nil, _function, 0, _hint_type) do
     ". If you are using the dot syntax, such as module.function(), " <>
-      "make sure the left-hand side of the dot is a module atom"
+      "make sure the left side of the dot is a module atom"
   end
 
   defp hint(module, function, arity, :suggest_function) do
@@ -2549,7 +2549,7 @@ defmodule ErlangError do
               "you attempted to apply a function named #{inspect(function)} on #{inspect(module)}. " <>
                 "If you are using Kernel.apply/3, make sure the module is an atom. " <>
                 "If you are using the dot syntax, such as module.function(), " <>
-                "make sure the left-hand side of the dot is an atom representing a module"
+                "make sure the left side of the dot is an atom representing a module"
 
             true ->
               "you attempted to apply a function on #{inspect(module)}. " <>
@@ -2560,8 +2560,11 @@ defmodule ErlangError do
 
       _ ->
         case error_info(:badarg, stacktrace, "errors were found at the given arguments") do
-          {:ok, reason, details} -> %ArgumentError{message: reason <> details}
-          :error -> %ArgumentError{}
+          {:ok, reason, details} ->
+            %ArgumentError{message: IO.chardata_to_string(reason) <> details}
+
+          :error ->
+            %ArgumentError{}
         end
     end
   end
@@ -2574,8 +2577,11 @@ defmodule ErlangError do
     default_reason = "a system limit has been reached due to errors at the given arguments"
 
     case error_info(:system_limit, stacktrace, default_reason) do
-      {:ok, reason, details} -> %SystemLimitError{message: reason <> details}
-      :error -> %SystemLimitError{}
+      {:ok, reason, details} ->
+        %SystemLimitError{message: IO.chardata_to_string(reason) <> details}
+
+      :error ->
+        %SystemLimitError{}
     end
   end
 
@@ -2625,7 +2631,7 @@ defmodule ErlangError do
     message =
       "key #{inspect(key)} not found in: #{inspect(term, pretty: true, limit: :infinity)}\n\n" <>
         "If you are using the dot syntax, such as map.field, " <>
-        "make sure the left-hand side of the dot is a map"
+        "make sure the left side of the dot is a map"
 
     %KeyError{key: key, term: term, message: message}
   end
@@ -2698,7 +2704,12 @@ defmodule ErlangError do
 
       cond do
         map_size(args_errors) > 0 ->
-          {:ok, reason, IO.iodata_to_binary([":\n\n" | Enum.map(args_errors, &arg_error/1)])}
+          args_details = Enum.map(args_errors, &arg_error/1)
+
+          general_details =
+            if general = extra[:general], do: ["\n", IO.chardata_to_string(general)], else: []
+
+          {:ok, reason, IO.iodata_to_binary([":\n\n", args_details, general_details])}
 
         general = extra[:general] ->
           {:ok, reason, ": " <> IO.chardata_to_string(general)}

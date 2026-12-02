@@ -102,6 +102,113 @@ defmodule Kernel.ParallelCompilerTest do
                )
     end
 
+    test "loads recompiled modules if a previous version was loaded" do
+      [fixture] = write_tmp("reloaded", reloaded: "defmodule WillBeReloaded, do: def(v, do: 1)")
+      path = tmp_path("reloaded_ebin")
+
+      assert {:ok, [WillBeReloaded], _} =
+               Kernel.ParallelCompiler.compile_to_path([fixture], path, return_diagnostics: true)
+
+      assert apply(WillBeReloaded, :v, []) == 1
+
+      File.write!(fixture, "defmodule WillBeReloaded, do: def(v, do: 2)")
+
+      capture_io(:stderr, fn ->
+        assert {:ok, [WillBeReloaded], _} =
+                 Kernel.ParallelCompiler.compile_to_path([fixture], path,
+                   return_diagnostics: true
+                 )
+      end)
+
+      assert apply(WillBeReloaded, :v, []) == 2
+    after
+      purge([WillBeReloaded])
+    end
+
+    test "warns on modules defined more than once" do
+      [redefined, loaded] =
+        write_tmp(
+          "redefined",
+          redefined: """
+          defmodule WillBeRedefined do
+          end
+
+          defmodule WillBeRedefined do
+          end
+          """,
+          loaded: """
+          defmodule WillBeRedefinedLoaded do
+          end
+
+          WillBeRedefinedLoaded.__info__(:module)
+
+          defmodule WillBeRedefinedLoaded do
+          end
+          """
+        )
+
+      output =
+        capture_io(:stderr, fn ->
+          assert {:ok, _modules, %{compile_warnings: warnings}} =
+                   Kernel.ParallelCompiler.compile_to_path(
+                     [redefined, loaded],
+                     tmp_path("redefined"),
+                     return_diagnostics: true
+                   )
+
+          # One warning by the compiler and one by defmodule, as the module was loaded
+          assert [
+                   %{file: ^redefined, position: 4, message: redefined_message},
+                   %{file: ^loaded, position: 6, message: loaded_message}
+                 ] = Enum.sort_by(warnings, & &1.file, :desc)
+
+          assert redefined_message =~
+                   ~r"redefining module WillBeRedefined \(current version defined in .*redefined.ex:1\)"
+
+          assert loaded_message =~
+                   ~r"redefining module WillBeRedefinedLoaded \(current version loaded from .*\)"
+        end)
+
+      assert output =~ "redefining module WillBeRedefined "
+    after
+      purge([WillBeRedefined, WillBeRedefinedLoaded])
+    end
+
+    test "invokes each_deadlock to compile more files" do
+      [user, provider] =
+        write_tmp(
+          "each_deadlock",
+          user: """
+          defmodule UserDeadlock do
+            @value ProviderDeadlock.value()
+            def value, do: @value
+          end
+          """,
+          provider: """
+          defmodule ProviderDeadlock do
+            def value, do: :provided
+          end
+          """
+        )
+
+      each_deadlock = fn ->
+        send(self(), :each_deadlock)
+
+        # Only provide the file once
+        case Process.put(:each_deadlock, true) do
+          nil -> [provider]
+          true -> []
+        end
+      end
+
+      assert {:ok, modules, @no_warnings} = compile([user], each_deadlock: each_deadlock)
+      assert ProviderDeadlock in modules
+      assert UserDeadlock.value() == :provided
+      assert_received :each_deadlock
+    after
+      purge([UserDeadlock, ProviderDeadlock])
+    end
+
     test "solves dependencies between modules" do
       fixtures =
         write_tmp(
@@ -407,6 +514,41 @@ defmodule Kernel.ParallelCompilerTest do
       assert msg =~ "** (CompileError) deadlocked waiting on struct FooDeadlock"
     end
 
+    test "stops processes waiting on modules when compilation fails" do
+      [user, failing] =
+        write_tmp(
+          "waiting_on_failure",
+          user: """
+          defmodule WaitingOnFailureUser do
+            def build(%WaitingOnFailure{} = x), do: x
+          end
+          """,
+          failing: """
+          defmodule WaitingOnFailure do
+            {:error, _} = Code.ensure_compiled(WaitingOnFailureMissing)
+            raise "oops"
+          end
+          """
+        )
+
+      capture_io(:stderr, fn ->
+        assert {:error, [_ | _], _} = compile([user, failing])
+      end)
+
+      # Processes still waiting for the compiler to answer
+      waiting =
+        for pid <- Process.list(),
+            {:dictionary, dict} <- [Process.info(pid, :dictionary)],
+            {:elixir_compiler_info, {compiler, _}} <- dict,
+            compiler == self(),
+            do: pid
+
+      for pid <- waiting do
+        ref = Process.monitor(pid)
+        assert_receive {:DOWN, ^ref, :process, ^pid, _}
+      end
+    end
+
     test "does not deadlock from Code.ensure_compiled" do
       [foo, bar] =
         write_tmp(
@@ -427,6 +569,56 @@ defmodule Kernel.ParallelCompilerTest do
       assert Enum.sort([FooCircular, BarCircular]) == [BarCircular, FooCircular]
     after
       purge([FooCircular, BarCircular])
+    end
+
+    test "does not depend on max_concurrency when releasing Code.ensure_compiled deadlocks" do
+      [foo, bar] =
+        write_tmp(
+          "parallel_ensure_concurrency",
+          foo: """
+          defmodule FooConcurrency do
+            {:error, :unavailable} = Code.ensure_compiled(BarConcurrency)
+          end
+          """,
+          bar: """
+          defmodule BarConcurrency do
+            {:error, :unavailable} = Code.ensure_compiled(FooConcurrency)
+          end
+          """
+        )
+
+      assert {:ok, modules, @no_warnings} = compile([foo, bar], max_concurrency: 1)
+      assert Enum.sort(modules) == [BarConcurrency, FooConcurrency]
+    after
+      purge([FooConcurrency, BarConcurrency])
+    end
+
+    test "does not answer later waits for modules released by deadlock" do
+      [foo, bar, baz] =
+        write_tmp(
+          "parallel_released_deadlock",
+          foo: """
+          defmodule FooReleased do
+            import BazReleased, only: []
+          end
+          """,
+          bar: """
+          defmodule BarReleased do
+            {:error, :unavailable} = Code.ensure_compiled(FooReleased)
+          end
+          """,
+          baz: """
+          defmodule BazReleased do
+            {:error, :unavailable} = Code.ensure_compiled(BarReleased)
+            {:error, :unavailable} = Code.ensure_compiled(BazReleasedMissing)
+          end
+          """
+        )
+
+      assert {:ok, modules, @no_warnings} = compile([foo, bar, baz])
+      assert Enum.sort(modules) == [BarReleased, BazReleased, FooReleased]
+    after
+      purge([FooReleased, BarReleased, BazReleased])
     end
 
     test "handles pmap compilation" do

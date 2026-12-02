@@ -49,6 +49,7 @@ expand({'__block__', _Meta, []}, S, E) ->
 expand({'__block__', _Meta, [Arg]}, S, E) ->
   expand(Arg, S, E);
 expand({'__block__', Meta, Args}, S, E) when is_list(Args) ->
+  assert_no_match_or_guard_scope(Meta, "block", S, E),
   {EArgs, SA, EA} = expand_block(Args, [], Meta, S, E),
   {{'__block__', Meta, EArgs}, SA, EA};
 
@@ -191,6 +192,8 @@ expand({'__MODULE__', _, Atom}, S, E) when is_atom(Atom) ->
   {?key(E, module), S, E};
 expand({'__DIR__', _, Atom}, S, E) when is_atom(Atom) ->
   {filename:dirname(?key(E, file)), S, E};
+expand({'__CALLER__', Meta, Atom}, #elixir_ex{caller=true, prematch=head_guard}, E) when is_atom(Atom) ->
+  file_error(Meta, E, ?MODULE, caller_in_head_guard);
 expand({'__CALLER__', Meta, Atom} = Caller, S, E) when is_atom(Atom) ->
   assert_no_match_scope(Meta, "__CALLER__", E),
   (not S#elixir_ex.caller) andalso function_error(Meta, E, ?MODULE, caller_not_allowed),
@@ -385,12 +388,14 @@ expand({'^', Meta, [Arg]}, #elixir_ex{prematch={Prematch, _, _}, vars={_, Write}
   NoMatchS = S#elixir_ex{prematch=pin, vars={Prematch, Write}},
 
   case expand(Arg, NoMatchS, E#{context := nil}) of
-    {{Name, _, Kind} = Var, #elixir_ex{unused=Unused}, _} when is_atom(Name), is_atom(Kind) ->
+    {{Name, _, Kind} = Var, #elixir_ex{unused=Unused}, _}
+        when is_atom(Name), is_atom(Kind), Name /= '__CALLER__', Name /= '__STACKTRACE__',
+             Name /= '__MODULE__', Name /= '__DIR__', Name /= '__ENV__' ->
       {{'^', Meta, [Var]}, S#elixir_ex{unused=Unused}, E};
 
     _ ->
-      function_error(Meta, E, ?MODULE, {invalid_arg_for_pin, Arg}),
-      {{'^', Meta, [Arg]}, S#elixir_ex{tainted_function=true}, E}
+      %% A local macro could be invoked and translate the invalid pin before compilation stops.
+      file_error(Meta, E, ?MODULE, {invalid_arg_for_pin, Arg})
   end;
 expand({'^', Meta, [Arg]}, S, E) ->
   function_error(Meta, E, ?MODULE, {pin_outside_of_match, Arg}),
@@ -544,6 +549,7 @@ expand({{'.', DotMeta, [Left, Right]}, Meta, Args}, S, E)
 expand({{'.', DotMeta, [Expr]}, Meta, Args}, S, E) when is_list(Args) ->
   assert_no_match_or_guard_scope(Meta, "anonymous call", S, E),
   {[EExpr | EArgs], SA, EA} = expand_args([Expr | Args], S, E),
+  is_atom(EExpr) andalso function_error(Meta, E, ?MODULE, {invalid_function_call, EExpr}),
   {{{'.', DotMeta, [EExpr]}, Meta, EArgs}, SA, EA};
 
 %% Invalid calls
@@ -612,18 +618,23 @@ expand_multi_alias_call(Kind, Meta, Base, Refs, Opts, S, E) ->
 
   case is_atom(BaseRef) of
     true ->
+      %% Expand the options once, as valid options expand to
+      %% literals, which can be expanded again for each ref
+      assert_no_match_or_guard_scope(Meta, atom_to_list(Kind), S, E),
+      {EOpts, SO, EO} = expand(Opts, SB, EB),
+
       Fun = fun
         ({'__aliases__', _, Ref}, SR, ER) ->
-          expand({Kind, Meta, [elixir_aliases:concat([BaseRef | Ref]), Opts]}, SR, ER);
+          expand({Kind, Meta, [elixir_aliases:concat([BaseRef | Ref]), EOpts]}, SR, ER);
 
         (Ref, SR, ER) when is_atom(Ref) ->
-          expand({Kind, Meta, [elixir_aliases:concat([BaseRef, Ref]), Opts]}, SR, ER);
+          expand({Kind, Meta, [elixir_aliases:concat([BaseRef, Ref]), EOpts]}, SR, ER);
 
         (Other, _SR, _ER) ->
           file_error(Meta, E, ?MODULE, {expected_compile_time_module, Kind, Other})
       end,
 
-      mapfold(Fun, SB, EB, Refs);
+      mapfold(Fun, SO, EO, Refs);
 
     false ->
       file_error(Meta, E, ?MODULE, {invalid_alias, Base})
@@ -858,6 +869,7 @@ rewrite_case_clauses(FalseMeta, FalseExpr, TrueMeta, TrueExpr) ->
 expand_for({for, Meta, [_ | _] = Args}, S, E, Return) ->
   assert_no_match_or_guard_scope(Meta, "for", S, E),
   {Cases, Block} = elixir_utils:split_opts(Args),
+  elixir_clauses:assert_keyword_options(Block, Meta, for, E),
   validate_opts(Meta, for, [do, into, uniq, reduce], Block, E),
 
   {Expr, Opts} =
@@ -1045,13 +1057,15 @@ expand_opts(Meta, Kind, Allowed, Opts, S, E) ->
   validate_opts(Meta, Kind, Allowed, EOpts, EE),
   {EOpts, SE, EE}.
 
-validate_opts(Meta, Kind, Allowed, Opts, E) when is_list(Opts) ->
-  [begin
-    file_error(Meta, E, ?MODULE, {unsupported_option, Kind, Key})
-  end || {Key, _} <- Opts, not lists:member(Key, Allowed)];
-
-validate_opts(Meta, Kind, _Allowed, Opts, E) ->
-  file_error(Meta, E, ?MODULE, {options_are_not_keyword, Kind, Opts}).
+validate_opts(Meta, Kind, Allowed, Opts, E) ->
+  case elixir_utils:is_keyword(Opts) of
+    true ->
+      [begin
+        file_error(Meta, E, ?MODULE, {unsupported_option, Kind, Key})
+      end || {Key, _} <- Opts, not lists:member(Key, Allowed)];
+    false ->
+      file_error(Meta, E, ?MODULE, {options_are_not_keyword, Kind, Opts})
+  end.
 
 no_alias_opts(Opts) when is_list(Opts) ->
   case lists:keyfind(as, 1, Opts) of
@@ -1317,6 +1331,8 @@ format_error({invalid_clauses, Name}) ->
     "the function \"~ts\" cannot handle clauses with the -> operator because it is not a macro. "
     "Please make sure you are invoking the proper name and that it is a macro",
   io_lib:format(Message, [Name]);
+format_error({invalid_function_call, Expr}) ->
+  io_lib:format("invalid function call :~ts.()", [Expr]);
 format_error({invalid_call, Call}) ->
   io_lib:format("invalid call ~ts", ['Elixir.Macro':to_string(Call)]);
 format_error({invalid_quoted_expr, Expr}) ->
@@ -1372,9 +1388,11 @@ format_error({nested_comparison, CompExpr}) ->
 format_error({undefined_local_capture, Fun, Arity}) ->
   io_lib:format("undefined function ~ts/~B (there is no such import)", [Fun, Arity]);
 format_error(caller_not_allowed) ->
-  "__CALLER__ is available only inside defmacro and defmacrop";
+  "__CALLER__ is available only inside defmacro and defmacrop bodies";
+format_error(caller_in_head_guard) ->
+  "__CALLER__ is not supported in macro head guards. Use it in the macro body instead";
 format_error(stacktrace_not_allowed) ->
-  "__STACKTRACE__ is available only inside catch and rescue clauses of try expressions";
+  "__STACKTRACE__ is available only in the bodies of catch and rescue clauses of try expressions";
 format_error({undefined_var_to_call, Name}) ->
   io_lib:format("variable \"~ts\" does not exist and is being expanded to \"~ts()\","
                 " please use parentheses to remove the ambiguity or change the variable name", [Name, Name]);

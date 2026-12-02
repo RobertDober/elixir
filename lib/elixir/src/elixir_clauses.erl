@@ -7,7 +7,7 @@
 -module(elixir_clauses).
 -export([parallel_match/4, match/6, clause/6, def/3, head/4,
          'case'/4, 'receive'/4, 'try'/4, 'cond'/4, with/4,
-         format_error/1]).
+         assert_keyword_options/4, format_error/1]).
 -import(elixir_errors, [file_error/4, file_warn/4]).
 -include("elixir.hrl").
 
@@ -191,8 +191,8 @@ def({Meta, Args, Guards, Body}, S, E) ->
   {EArgs, SA, EA} = elixir_expand:expand_args(Args, S#elixir_ex{prematch={#{}, {#{}, []}, 0}}, E#{context := match}),
   #elixir_ex{prematch={_, Cycles, _}} = SA,
   validate_cycles(Cycles, Meta, {?key(E, function), Args}, E),
-  {EGuards, SG, EG} = guards(Guards, SA#elixir_ex{prematch=none}, EA#{context := guard}),
-  {EBody, SB, EB} = elixir_expand:expand(Body, SG, EG#{context := nil}),
+  {EGuards, SG, EG} = guards(Guards, SA#elixir_ex{prematch=head_guard}, EA#{context := guard}),
+  {EBody, SB, EB} = elixir_expand:expand(Body, SG#elixir_ex{prematch=none}, EG#{context := nil}),
   elixir_env:check_unused_vars(SB, EB),
   {Meta, EArgs, EGuards, EBody}.
 
@@ -254,9 +254,8 @@ warn_zero_length_guard(_, _) ->
 
 'case'(Meta, [], _S, E) ->
   file_error(Meta, E, elixir_expand, {missing_option, 'case', [do]});
-'case'(Meta, Opts, _S, E) when not is_list(Opts) ->
-  file_error(Meta, E, elixir_expand, {invalid_args, 'case'});
 'case'(Meta, Opts, S, E) ->
+  assert_keyword_options(Opts, Meta, 'case', E),
   ok = assert_at_most_once('do', Opts, 0, fun(Key) ->
     file_error(Meta, E, ?MODULE, {duplicated_clauses, 'case', Key})
   end),
@@ -273,9 +272,8 @@ expand_case(Meta, {Key, _}, _S, E) ->
 
 'cond'(Meta, [], _S, E) ->
   file_error(Meta, E, elixir_expand, {missing_option, 'cond', [do]});
-'cond'(Meta, Opts, _S, E) when not is_list(Opts) ->
-  file_error(Meta, E, elixir_expand, {invalid_args, 'cond'});
 'cond'(Meta, Opts, S, E) ->
+  assert_keyword_options(Opts, Meta, 'cond', E),
   ok = assert_at_most_once('do', Opts, 0, fun(Key) ->
     file_error(Meta, E, ?MODULE, {duplicated_clauses, 'cond', Key})
   end),
@@ -292,9 +290,8 @@ expand_cond(Meta, {Key, _}, _S, E) ->
 
 'receive'(Meta, [], _S, E) ->
   file_error(Meta, E, elixir_expand, {missing_option, 'receive', [do, 'after']});
-'receive'(Meta, Opts, _S, E) when not is_list(Opts) ->
-  file_error(Meta, E, elixir_expand, {invalid_args, 'receive'});
 'receive'(Meta, Opts, S, E) ->
+  assert_keyword_options(Opts, Meta, 'receive', E),
   RaiseError = fun(Key) ->
     file_error(Meta, E, ?MODULE, {duplicated_clauses, 'receive', Key})
   end,
@@ -320,6 +317,7 @@ expand_receive(Meta, {Key, _}, _S, E) ->
 
 with(Meta, Args, S, E) ->
   {Exprs, Opts0} = elixir_utils:split_opts(Args),
+  assert_keyword_options(Opts0, Meta, with, E),
   S0 = elixir_env:reset_unused_vars(S),
   {EExprs, {S1, E1, HasMatch}} = lists:mapfoldl(fun expand_with/2, {S0, E, false}, Exprs),
   {EDo, Opts1, S2} = expand_with_do(Meta, Opts0, S, S1, E1),
@@ -375,13 +373,14 @@ expand_with_else(Meta, Opts, S, E, HasMatch) ->
 
 %% Try
 
-'try'(Meta, [], _S, E) ->
-  file_error(Meta, E, elixir_expand, {missing_option, 'try', [do]});
 'try'(Meta, [{do, _}], _S, E) ->
   file_error(Meta, E, elixir_expand, {missing_option, 'try', ['catch', 'rescue', 'after']});
-'try'(Meta, Opts, _S, E) when not is_list(Opts) ->
-  file_error(Meta, E, elixir_expand, {invalid_args, 'try'});
 'try'(Meta, Opts, S, E) ->
+  assert_keyword_options(Opts, Meta, 'try', E),
+  case lists:keymember(do, 1, Opts) of
+    true -> ok;
+    false -> file_error(Meta, E, elixir_expand, {missing_option, 'try', [do]})
+  end,
   % TODO: Make this an error on v2.0
   case Opts of
     [{do, _}, {'else', _}] ->
@@ -418,10 +417,12 @@ expand_try(Meta, {Key, _}, _S, E) ->
   file_error(Meta, E, ?MODULE, {unexpected_option, 'try', Key}).
 
 expand_clauses_with_stacktrace(Meta, Fun, Clauses, S, E) ->
-  OldStacktrace = S#elixir_ex.stacktrace,
-  SS = S#elixir_ex{stacktrace=true},
-  {Ret, SE} = expand_clauses(Meta, 'try', Fun, Clauses, SS, E),
-  {Ret, SE#elixir_ex{stacktrace=OldStacktrace}}.
+  Head = fun(HeadMeta, Args, SA, EA) ->
+    {EArgs, SB, EB} = Fun(HeadMeta, Args, SA#elixir_ex{stacktrace=false}, EA),
+    {EArgs, SB#elixir_ex{stacktrace=true}, EB}
+  end,
+  {Ret, SE} = expand_clauses(Meta, 'try', Head, Clauses, S, E),
+  {Ret, SE#elixir_ex{stacktrace=S#elixir_ex.stacktrace}}.
 
 expand_catch(Meta, [{'when', _, [_, _, _, _ | _]}], _, E) ->
   Error = {wrong_number_of_args_for_clause, "one or two args", origin(Meta, 'try'), 'catch'},
@@ -448,6 +449,20 @@ expand_rescue(Meta, [Arg], S, E) ->
 expand_rescue(Meta, _, _, E) ->
   Error = {wrong_number_of_args_for_clause, "one argument", origin(Meta, 'try'), 'rescue'},
   file_error(Meta, E, ?MODULE, Error).
+
+%% rescue __MODULE__ => _ in [__MODULE__]
+expand_rescue({'__MODULE__', _, Context}, S, E) when is_atom(Context) ->
+  expand_rescue(?key(E, module), S, E);
+
+%% Reject compilation environment macros as bindings and allow only __MODULE__ as a filter.
+expand_rescue({Name, _, Context}, _S, _E) when is_atom(Context), ?is_env_macro(Name) ->
+  false;
+expand_rescue({in, _, [{Name, _, Context}, _]}, _S, _E)
+    when is_atom(Context), ?is_env_macro(Name) ->
+  false;
+expand_rescue({in, _, [_, {Name, _, Context}]}, _S, _E)
+    when is_atom(Context), Name =/= '__MODULE__', ?is_env_macro(Name) ->
+  false;
 
 %% rescue var
 expand_rescue({Name, Meta, Atom} = Var, S, E) when is_atom(Name), is_atom(Atom) ->
@@ -490,6 +505,8 @@ expand_rescue(Arg, S, E) ->
 
 normalize_rescue(Atom) when is_atom(Atom) ->
   [Atom];
+normalize_rescue([]) ->
+  false;
 normalize_rescue(Other) ->
   is_list(Other) andalso lists:all(fun is_atom/1, Other) andalso Other.
 
@@ -532,6 +549,12 @@ expand_clauses_origin(Meta, Kind, Fun, {Key, [_ | _] = Clauses}, S, E) ->
 expand_clauses_origin(Meta, Kind, _Fun, {Key, _}, _, E) ->
   file_error(Meta, E, ?MODULE, {bad_or_missing_clauses, {Kind, Key}}).
 
+assert_keyword_options(Opts, Meta, Kind, E) ->
+  case elixir_utils:is_keyword(Opts) of
+    true -> ok;
+    false -> file_error(Meta, E, ?MODULE, {options_are_not_keyword, Kind})
+  end.
+
 assert_at_most_once(_Kind, [], _Count, _Fun) -> ok;
 assert_at_most_once(Kind, [{Kind, _} | _], 1, ErrorFun) ->
   ErrorFun(Kind);
@@ -554,6 +577,9 @@ origin(Meta, Default) ->
     {definition, Definition} -> Definition;
     false -> Default
   end.
+
+format_error({options_are_not_keyword, Kind}) ->
+  io_lib:format("invalid options for ~ts, expected a keyword list", [Kind]);
 
 format_error({duplicate_match, Expr}) ->
   String = 'Elixir.Macro':to_string(Expr),

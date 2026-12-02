@@ -53,6 +53,30 @@ defmodule Kernel.ExpansionTest do
 
       assert expand(before_expansion) == after_expansion
     end
+
+    test "rejects blocks with multiple expressions in patterns" do
+      message = ~r"block is not allowed in matches"
+
+      assert_compile_error(message, fn ->
+        expand(Code.string_to_quoted!("(a; b) = :ok"))
+      end)
+
+      assert_compile_error(message, fn ->
+        expand(Code.string_to_quoted!("case :ok do (1; a) -> a end"))
+      end)
+    end
+
+    test "rejects blocks with multiple expressions in guards" do
+      assert_compile_error(~r"block is not allowed in guards", fn ->
+        expand(Code.string_to_quoted!("fn x when (x; x) -> x end"))
+      end)
+    end
+
+    test "rejects blocks with multiple expressions in bitstring pattern sizes" do
+      assert_compile_error(~r"block is not allowed inside a bitstring size specifier", fn ->
+        expand(Code.string_to_quoted!("<<a::size((1; 8))>> = <<0>>"))
+      end)
+    end
   end
 
   describe "alias" do
@@ -64,6 +88,12 @@ defmodule Kernel.ExpansionTest do
 
       assert output == :hello
       assert env.aliases == [{:"Elixir.True", true}, {:"Elixir.World", :hello}]
+    end
+
+    test "raises when options are not a keyword list" do
+      assert_compile_error("invalid options for alias, expected a keyword list, got: [1]", fn ->
+        expand(quote(do: alias(:lists, [1])))
+      end)
     end
 
     test "invalid alias" do
@@ -165,6 +195,15 @@ defmodule Kernel.ExpansionTest do
       end)
     end
 
+    test "raises when options are not a keyword list" do
+      assert_compile_error(
+        "invalid options for import, expected a keyword list, got: [:foo]",
+        fn ->
+          expand(quote(do: import(:lists, [:foo])))
+        end
+      )
+    end
+
     test "raises for non-compile-time module" do
       assert_compile_error(~r"invalid argument for import, .*, got: {:a, :tuple}", fn ->
         expand(quote(do: import({:a, :tuple})))
@@ -182,6 +221,12 @@ defmodule Kernel.ExpansionTest do
     test "invalid options" do
       assert_compile_error(~r"unsupported option :ops given to require", fn ->
         expand(quote(do: require(Foo, ops: 1)))
+      end)
+    end
+
+    test "raises when options are not a keyword list" do
+      assert_compile_error("invalid options for require, expected a keyword list, got: [1]", fn ->
+        expand(quote(do: require(:lists, [1])))
       end)
     end
   end
@@ -719,6 +764,12 @@ defmodule Kernel.ExpansionTest do
     test "expands base and args" do
       assert expand(quote(do: a.(b))) == quote(do: a().(b()))
     end
+
+    test "raises on atom base" do
+      assert_compile_error(~r"invalid function call :foo.()", fn ->
+        expand(quote(do: :foo.(a)))
+      end)
+    end
   end
 
   describe "remotes" do
@@ -938,6 +989,14 @@ defmodule Kernel.ExpansionTest do
                quote(do: for(a <- b(), c = a, do: c, into: []))
     end
 
+    test "keeps list filters before do" do
+      assert expand(quote(do: for(a <- b, [c = a], do: c))) ==
+               quote(do: for(a <- b(), [c = a], do: c, into: []))
+
+      assert expand(quote(do: for(a <- b, [], do: a))) ==
+               quote(do: for(a <- b(), [], do: a, into: []))
+    end
+
     test "variables inside options do not leak" do
       before_expansion =
         quote do
@@ -1038,9 +1097,29 @@ defmodule Kernel.ExpansionTest do
         expand(quote(do: for(_ <- 1..2, do: 1, other: 1)))
       end)
     end
+
+    test "raises when options are not a keyword list" do
+      message = "invalid options for for, expected a keyword list"
+
+      assert_compile_error(message, fn ->
+        expand(quote(do: for(x <- [1], [2, {:do, x}])))
+      end)
+
+      assert_compile_error(message, fn ->
+        expand(quote(do: for(x <- [1], [2])))
+      end)
+    end
   end
 
   describe "with" do
+    test "keeps list expressions before do" do
+      assert expand(quote(do: with(a <- b, [c = a], do: c))) ==
+               quote(do: with(a <- b(), [c = a], do: c))
+
+      assert expand(quote(do: with(a <- b, [], do: a))) ==
+               quote(do: with(a <- b(), [], do: a))
+    end
+
     test "variables do not leak" do
       before_expansion =
         quote do
@@ -1205,6 +1284,18 @@ defmodule Kernel.ExpansionTest do
             end
           end
         )
+      end)
+    end
+
+    test "raises when options are not a keyword list" do
+      message = "invalid options for with, expected a keyword list"
+
+      assert_compile_error(message, fn ->
+        expand(quote(do: with(x <- 1, [2, {:do, x}])))
+      end)
+
+      assert_compile_error(message, fn ->
+        expand(quote(do: with(x <- 1, [2])))
       end)
     end
   end
@@ -1532,9 +1623,15 @@ defmodule Kernel.ExpansionTest do
       )
     end
 
-    test "raises for invalid arguments" do
-      assert_compile_error(~r"invalid arguments for \"cond\"", fn ->
+    test "raises when options are not a keyword list" do
+      message = "invalid options for cond, expected a keyword list"
+
+      assert_compile_error(message, fn ->
         expand(quote(do: cond(:foo)))
+      end)
+
+      assert_compile_error(message, fn ->
+        expand(quote(do: cond([x])))
       end)
     end
 
@@ -1724,9 +1821,19 @@ defmodule Kernel.ExpansionTest do
       )
     end
 
-    test "fails with invalid arguments" do
-      assert_compile_error(~r"invalid arguments for \"case\"", fn ->
+    test "fails when options are not a keyword list" do
+      message = "invalid options for case, expected a keyword list"
+
+      assert_compile_error(message, fn ->
         expand(quote(do: case(:foo, :bar)))
+      end)
+
+      assert_compile_error(message, fn ->
+        expand(quote(do: case(x, [2])))
+      end)
+
+      assert_compile_error(message, fn ->
+        expand(quote(do: case(x, [{1, 2}])))
       end)
     end
 
@@ -1976,9 +2083,15 @@ defmodule Kernel.ExpansionTest do
       end)
     end
 
-    test "raises for invalid arguments" do
-      assert_compile_error(~r"invalid arguments for \"receive\"", fn ->
+    test "raises when options are not a keyword list" do
+      message = "invalid options for receive, expected a keyword list"
+
+      assert_compile_error(message, fn ->
         expand(quote(do: receive(:foo)))
+      end)
+
+      assert_compile_error(message, fn ->
+        expand(quote(do: receive([2])))
       end)
     end
 
@@ -2106,6 +2219,7 @@ defmodule Kernel.ExpansionTest do
           rescue
             x -> x
             Error -> x
+            e in __MODULE__ -> e
           end
 
           x
@@ -2118,6 +2232,7 @@ defmodule Kernel.ExpansionTest do
           rescue
             x -> x
             unquote(:in)(_, [:"Elixir.Error"]) -> x()
+            e in [unquote(__MODULE__)] -> e
           end
 
           x()
@@ -2213,9 +2328,19 @@ defmodule Kernel.ExpansionTest do
       end)
     end
 
-    test "raises with invalid arguments" do
-      assert_compile_error(~r"invalid arguments for \"try\"", fn ->
+    test "raises when options are not a keyword list" do
+      message = "invalid options for try, expected a keyword list"
+
+      assert_compile_error(message, fn ->
         expand(quote(do: try(:foo)))
+      end)
+
+      assert_compile_error(message, fn ->
+        expand(quote(do: try([x])))
+      end)
+
+      assert_compile_error(message, fn ->
+        expand(quote(do: try([{:do, 1}, 2])))
       end)
     end
 
@@ -2255,6 +2380,64 @@ defmodule Kernel.ExpansionTest do
           end
 
         expand(code)
+      end)
+
+      assert_compile_error(~r"invalid \"rescue\" clause\. The clause should match", fn ->
+        code =
+          quote do
+            try do
+              x
+            rescue
+              e in [] -> e
+            end
+          end
+
+        expand(code)
+      end)
+
+      assert_compile_error(~r"invalid \"rescue\" clause\. The clause should match", fn ->
+        code =
+          quote do
+            try do
+              x
+            rescue
+              [] -> :ok
+            end
+          end
+
+        expand(code)
+      end)
+    end
+
+    test "rejects compilation environment macros other than __MODULE__ as rescue filters" do
+      for name <- [:__DIR__, :__ENV__, :__CALLER__, :__STACKTRACE__] do
+        macro = Macro.var(name, __MODULE__)
+
+        assert_invalid_rescue(macro)
+        assert_invalid_rescue(quote(do: _ in unquote(macro)))
+      end
+    end
+
+    test "rejects compilation environment macros as rescue variables" do
+      for name <- [:__MODULE__, :__DIR__, :__ENV__, :__CALLER__, :__STACKTRACE__] do
+        macro = Macro.var(name, __MODULE__)
+
+        assert_invalid_rescue(quote(do: unquote(macro) in _))
+        assert_invalid_rescue(quote(do: unquote(macro) in RuntimeError))
+      end
+    end
+
+    defp assert_invalid_rescue(head) do
+      assert_compile_error(~r"invalid \"rescue\" clause\. The clause should match", fn ->
+        expand(
+          quote do
+            try do
+              x
+            rescue
+              unquote(head) -> :ok
+            end
+          end
+        )
       end)
     end
 

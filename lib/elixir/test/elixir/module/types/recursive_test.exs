@@ -336,6 +336,14 @@ defmodule Module.Types.RecursiveTest do
       assert subtype?(tx, ty)
     end
 
+    test "subtyping through function codomains" do
+      # W = (-> W), built twice so that the two copies are distinct nodes
+      w = fn -> recursive(%{W: fn recur -> fun([], recur.(:W)) end}) |> Map.fetch!(:W) end
+
+      assert equal?(w.(), w.())
+      refute subtype?(w.(), fun([], atom([:ok])))
+    end
+
     test "recursive map domains" do
       # X = %{atom() => X}
       %{X: node} =
@@ -545,7 +553,7 @@ defmodule Module.Types.RecursiveTest do
           X: fn recur -> tuple([recur.(:X)]) |> bare_union(tuple([atom()])) end
         })
 
-      assert {:ok, type} = fun_apply(fun([term()], integer()), [nx])
+      assert {:ok, type} = fun_apply(fun([term()], integer()), [nx], false)
       assert equal?(type, integer())
     end
   end
@@ -1334,7 +1342,7 @@ defmodule Module.Types.RecursiveTest do
     test "functions" do
       assert_node(args_to_domain([integer()]), &domain_to_args/1)
       assert_node(args_to_domain([integer()]), &domain_to_flat_args(&1, 1))
-      assert_node(fun([integer()], atom()), &fun_apply(&1, [integer()]))
+      assert_node(fun([integer()], atom()), &fun_apply(&1, [integer()], false))
       assert_node(fun([integer()], atom()), &fun_apply_or_none(&1, [integer()]))
     end
 

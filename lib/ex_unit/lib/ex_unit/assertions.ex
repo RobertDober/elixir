@@ -166,9 +166,8 @@ defmodule ExUnit.Assertions do
 
   defmacro assert({:match?, meta, [left, right]} = assertion) do
     code = escape_quoted(:assert, meta, mark_as_generated(assertion))
-    match? = {:match?, meta, [left, Macro.var(:right, __MODULE__)]}
-
     left = __expand_pattern__(left, __CALLER__)
+    match? = {:match?, meta, [left, Macro.var(:right, __MODULE__)]}
     pins = collect_pins_from_pattern(left, Macro.Env.vars(__CALLER__))
 
     quote do
@@ -226,9 +225,8 @@ defmodule ExUnit.Assertions do
   """
   defmacro refute({:match?, meta, [left, right]} = assertion) do
     code = escape_quoted(:refute, meta, assertion)
-    match? = {:match?, meta, [left, Macro.var(:right, __MODULE__)]}
-
     left = __expand_pattern__(left, __CALLER__)
+    match? = {:match?, meta, [left, Macro.var(:right, __MODULE__)]}
     pins = collect_pins_from_pattern(left, Macro.Env.vars(__CALLER__))
 
     quote do
@@ -302,8 +300,7 @@ defmodule ExUnit.Assertions do
     context = if op in [:===, :!==], do: :===, else: :==
 
     quote do
-      left = unquote(left)
-      right = unquote(right)
+      {left, right} = {unquote(left), unquote(right)}
       expr = unquote(expr)
       message = unquote(message)
 
@@ -329,8 +326,7 @@ defmodule ExUnit.Assertions do
     context = if op in [:===, :!==], do: :===, else: :==
 
     quote do
-      left = unquote(left)
-      right = unquote(right)
+      {left, right} = {unquote(left), unquote(right)}
 
       ExUnit.Assertions.assert(unquote(call),
         left: left,
@@ -363,13 +359,12 @@ defmodule ExUnit.Assertions do
       ^expr when not reserved? and not all_quoted_literals? ->
         vars = for i <- 1..arity, do: Macro.var(String.to_unsafe_atom("arg#{i}"), __MODULE__)
 
-        quoted =
-          quote do
-            {unquote_splicing(vars)} = {unquote_splicing(args)}
-            unquote({root, meta, vars})
-          end
+        args =
+          Enum.zip_with(vars, args, fn var, arg ->
+            quote do: unquote(var) = unquote(arg)
+          end)
 
-        {vars, quoted}
+        {vars, {root, meta, args}}
 
       other ->
         {ExUnit.AssertionError.no_value(), other}
@@ -430,11 +425,29 @@ defmodule ExUnit.Assertions do
         end
       )
 
-    quote do
-      right = unquote(right)
-      expr = unquote(code)
-      {unquote_splicing(vars)} = unquote(match_expr)
-      right
+    if pins == [] do
+      quote do
+        right = unquote(right)
+        expr = unquote(code)
+        {unquote_splicing(vars)} = unquote(match_expr)
+        right
+      end
+    else
+      # The right side may rebind pinned variables, so we read them
+      # alongside the right side and restore them within the match
+      pinned = Enum.map(pins, &elem(&1, 1))
+
+      quote do
+        {right, pinned} = {unquote(right), {unquote_splicing(pinned)}}
+        expr = unquote(code)
+
+        {unquote_splicing(vars)} =
+          case pinned do
+            {unquote_splicing(pinned)} -> unquote(match_expr)
+          end
+
+        right
+      end
     end
   end
 
@@ -457,7 +470,7 @@ defmodule ExUnit.Assertions do
   end
 
   def assert(value, opts) when is_list(opts) do
-    if !value, do: raise(ExUnit.AssertionError, opts)
+    unless value, do: raise(ExUnit.AssertionError, opts)
     true
   end
 

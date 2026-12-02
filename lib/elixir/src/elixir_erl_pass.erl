@@ -455,8 +455,8 @@ translate_with_do([{'<-', Meta, [Left, Expr]} | Rest], _Ann, Do, Else, S) ->
   {Args, Guards} = elixir_utils:extract_guards(Left),
   {TExpr, SR} = translate(Expr, Ann, S),
   {TArgs, SA} = elixir_erl_clauses:match(Ann, fun translate/3, Args, SR),
-  TGuards = elixir_erl_clauses:guards(Ann, Guards, SA#elixir_erl.extra_guards, SA),
-  {TBody, SB} = translate_with_do(Rest, Ann, Do, Else, SA#elixir_erl{extra_guards=[]}),
+  {TGuards, SG} = elixir_erl_clauses:guards(Ann, Guards, SA#elixir_erl.extra_guards, SA),
+  {TBody, SB} = translate_with_do(Rest, Ann, Do, Else, SG#elixir_erl{extra_guards=[]}),
   Clause = {clause, Ann, [TArgs], TGuards, unblock(TBody)},
   {{'case', Ann, TExpr, [Clause, Else]}, SB};
 translate_with_do([Expr | Rest], Ann, Do, Else, S) ->
@@ -485,18 +485,21 @@ translate_map(Ann, [{'|', Meta, [Update, Assocs]}], S) ->
 translate_map(Ann, Assocs, S) ->
   translate_map(Ann, Assocs, none, S).
 
-translate_map(Ann, Assocs, TUpdate, #elixir_erl{extra=Extra} = S) ->
+translate_map(Ann, Assocs, TUpdate, #elixir_erl{context=Context, extra=Extra} = S) ->
   Op = translate_key_val_op(TUpdate, S),
 
+  %% Maps inside a pattern key are constructed as values.
+  KeyExtra = case Context of match -> map_key; _ -> Extra end,
+
   {TArgs, SA} = lists:mapfoldl(fun({Key, Value}, Acc0) ->
-    {TKey, Acc1} = translate(Key, Ann, Acc0#elixir_erl{extra=map_key}),
+    {TKey, Acc1} = translate(Key, Ann, Acc0#elixir_erl{extra=KeyExtra}),
     {TValue, Acc2} = translate(Value, Ann, Acc1#elixir_erl{extra=Extra}),
     {{Op, Ann, TKey, TValue}, Acc2}
   end, S, Assocs),
 
   build_map(Ann, TUpdate, TArgs, SA).
 
-translate_key_val_op(_TUpdate, #elixir_erl{extra=map_key}) -> map_field_assoc;
+translate_key_val_op(none, #elixir_erl{context=match, extra=map_key}) -> map_field_assoc;
 translate_key_val_op(_TUpdate, #elixir_erl{context=match}) -> map_field_exact;
 translate_key_val_op(none, _) -> map_field_assoc;
 translate_key_val_op(_, _) -> map_field_exact.
@@ -731,7 +734,7 @@ rewrite_strategy(Left, shift, [Struct, Opts | RestArgs], _S) when
   Left == 'Elixir.NaiveDateTime';
   Left == 'Elixir.Time'
 ->
-  case basic_type_arg(Opts) of
+  case is_list(Opts) andalso basic_type_arg(Opts) of
     true ->
       try
         {inline_args, [Struct, Left:'__duration__!'(Opts) | RestArgs]}
@@ -743,7 +746,7 @@ rewrite_strategy(Left, shift, [Struct, Opts | RestArgs], _S) when
       none
   end;
 rewrite_strategy(Left, Right, Args, _S) ->
-  case inline_pure_function(Left, Right) andalso basic_type_arg(Args) of
+  case inline_pure_function(Left, Right, Args) andalso basic_type_arg(Args) of
     true ->
       try
         {inline_pure, apply(Left, Right, Args)}
@@ -795,24 +798,25 @@ evaluate_first(Args, Ann, S, Fun) ->
   Var = {var, Ann, VarName},
   {{block, Ann, [{match, Ann, Var, Head}, Fun([Var | Tail])]}, ST}.
 
-inline_pure_function('Elixir.Duration', 'new!') -> true;
-inline_pure_function('Elixir.MapSet', new) -> true;
-inline_pure_function('Elixir.String', length) -> true;
-inline_pure_function('Elixir.String', graphemes) -> true;
-inline_pure_function('Elixir.String', codepoints) -> true;
-inline_pure_function('Elixir.String', split) -> true;
-inline_pure_function('Elixir.Kernel', to_timeout) -> true;
-inline_pure_function('Elixir.URI', encode_query) -> true;
-inline_pure_function('Elixir.URI', encode_www_form) -> true;
-inline_pure_function('Elixir.URI', decode) -> true;
-inline_pure_function('Elixir.URI', decode_www_form) -> true;
-inline_pure_function('Elixir.Version', parse) -> true;
-inline_pure_function('Elixir.Version', 'parse!') -> true;
-inline_pure_function('Elixir.Version', parse_requirement) -> true;
-inline_pure_function('Elixir.Version', 'parse_requirement!') -> true;
-inline_pure_function(_Left, _Right) -> false.
+% Only fold enumerable arguments when the implementation handles lists directly.
+inline_pure_function('Elixir.Duration', 'new!', [Units]) -> is_list(Units);
+inline_pure_function('Elixir.MapSet', new, []) -> true;
+inline_pure_function('Elixir.MapSet', new, [Enumerable]) -> is_list(Enumerable);
+inline_pure_function('Elixir.String', length, _Args) -> true;
+inline_pure_function('Elixir.String', graphemes, _Args) -> true;
+inline_pure_function('Elixir.String', codepoints, _Args) -> true;
+inline_pure_function('Elixir.String', split, _Args) -> true;
+inline_pure_function('Elixir.Kernel', to_timeout, _Args) -> true;
+inline_pure_function('Elixir.URI', encode_www_form, _Args) -> true;
+inline_pure_function('Elixir.URI', decode, _Args) -> true;
+inline_pure_function('Elixir.URI', decode_www_form, _Args) -> true;
+inline_pure_function('Elixir.Version', parse, _Args) -> true;
+inline_pure_function('Elixir.Version', 'parse!', _Args) -> true;
+inline_pure_function('Elixir.Version', parse_requirement, _Args) -> true;
+inline_pure_function('Elixir.Version', 'parse_requirement!', _Args) -> true;
+inline_pure_function(_Left, _Right, _Args) -> false.
 
-% we do not want to try and inline calls which might depend on protocols that might be overridden later
+% Basic literals can still reach protocol dispatch, depending on the function.
 basic_type_arg(Term) when is_number(Term); is_atom(Term); is_binary(Term) -> true;
 basic_type_arg(List) when is_list(List) -> lists:all(fun basic_type_arg/1, List);
 basic_type_arg({Left, Right}) -> basic_type_arg(Left) and basic_type_arg(Right);

@@ -7,12 +7,20 @@ defmodule Mix.Compilers.Protocol do
   @manifest "compile.protocols"
   @manifest_vsn 3
 
-  ## Umbrella handling
+  ## Umbrella and shared build handling
 
   @switches [force: :boolean, verbose: :boolean, consolidate_protocols: :boolean]
 
-  def umbrella(args, res) do
+  @doc """
+  Consolidates protocols for an umbrella or a project with a shared build.
+
+  We diff against all protocols and implementations from the given project
+  and its local dependencies whenever any of them have been compiled since
+  our last consolidation.
+  """
+  def shared(args, res) do
     config = Mix.Project.config()
+    own_paths = if Mix.Project.umbrella?(config), do: [], else: [Mix.Project.app_path(config)]
     {opts, _, _} = OptionParser.parse(args, switches: @switches)
 
     opts =
@@ -34,26 +42,43 @@ defmodule Mix.Compilers.Protocol do
         :off ->
           res
 
-        :on when res == :noop ->
-          :noop
-
         on_or_force ->
           deps_paths =
-            for %{scm: scm, opts: opts} <- Mix.Dep.cached(),
-                not scm.fetchable?(),
-                do: opts[:build]
+            own_paths ++
+              for %{scm: scm, opts: opts} <- Mix.Dep.cached(),
+                  not scm.fetchable?(),
+                  do: opts[:build]
 
-          protocols_and_impls = Mix.Compilers.Elixir.protocols_and_impls_from_paths(deps_paths)
+          # Even if the compilation was a noop, we or our dependencies may have
+          # been compiled by other projects on the shared build. Since they compile
+          # under the same build lock, any compilation we have not seen started at
+          # or after the time our manifest was written.
+          if on_or_force == :on and res == :noop and
+               not deps_compiled_since?(deps_paths, manifest) do
+            :noop
+          else
+            protocols_and_impls = Mix.Compilers.Elixir.protocols_and_impls_from_paths(deps_paths)
+            force? = on_or_force == :force
 
-          case compile(on_or_force == :force, old_protocols_and_impls, protocols_and_impls, opts) do
-            :ok ->
-              write_manifest(manifest, {config_mtime, protocols_and_impls})
-              :ok
+            # Always write the manifest, so we don't diff the children again
+            result =
+              case compile(force?, old_protocols_and_impls, protocols_and_impls, opts) do
+                :ok -> :ok
+                :noop -> res
+              end
 
-            :noop ->
-              res
+            write_manifest(manifest, {config_mtime, protocols_and_impls})
+            result
           end
       end
+    end)
+  end
+
+  defp deps_compiled_since?(deps_paths, manifest) do
+    modified = Mix.Utils.last_modified(manifest)
+
+    Enum.any?(deps_paths, fn path ->
+      Mix.Utils.last_modified(Path.join(path, ".mix/compile.elixir")) >= modified
     end)
   end
 

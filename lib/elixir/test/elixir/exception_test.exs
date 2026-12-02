@@ -566,12 +566,12 @@ defmodule ExceptionTest do
       assert blame_message([], & &1.foo()) ==
                "you attempted to apply a function named :foo on []. If you are using Kernel.apply/3, make sure " <>
                  "the module is an atom. If you are using the dot syntax, such as " <>
-                 "module.function(), make sure the left-hand side of the dot is an atom representing a module"
+                 "module.function(), make sure the left side of the dot is an atom representing a module"
 
       assert blame_message([], &apply(&1, :foo, [])) ==
                "you attempted to apply a function named :foo on []. If you are using Kernel.apply/3, make sure " <>
                  "the module is an atom. If you are using the dot syntax, such as " <>
-                 "module.function(), make sure the left-hand side of the dot is an atom representing a module"
+                 "module.function(), make sure the left side of the dot is an atom representing a module"
 
       assert blame_message([], &apply(&1, :foo, [1, 2])) ==
                "you attempted to apply a function on []. Modules (the first argument of apply) must always be an atom"
@@ -723,12 +723,12 @@ defmodule ExceptionTest do
     test "annotates undefined function clause error with nil hints" do
       assert blame_message(nil, & &1.foo()) ==
                "function nil.foo/0 is undefined. If you are using the dot syntax, " <>
-                 "such as module.function(), make sure the left-hand side of " <>
+                 "such as module.function(), make sure the left side of " <>
                  "the dot is a module atom"
 
       assert blame_message("nil.foo()", &Code.eval_string/1) ==
                "function nil.foo/0 is undefined. If you are using the dot syntax, " <>
-                 "such as module.function(), make sure the left-hand side of " <>
+                 "such as module.function(), make sure the left side of " <>
                  "the dot is a module atom"
     end
 
@@ -1060,6 +1060,51 @@ defmodule ExceptionTest do
   end
 
   describe "error_info" do
+    test "custom Erlang error in rescue" do
+      detail = "the input is missing a header"
+      error_info = %{module: __MODULE__, cause: detail}
+
+      exception =
+        try do
+          :erlang.error(:custom_error, [], error_info: error_info)
+        rescue
+          e -> e
+        end
+
+      assert %ErlangError{original: :custom_error} = exception
+      assert Exception.message(exception) == "Erlang error: :custom_error: #{detail}"
+    end
+
+    test "custom Erlang error in ErlangError rescue" do
+      detail = "the input has an invalid checksum"
+      error_info = %{module: __MODULE__, cause: detail}
+
+      exception =
+        try do
+          :erlang.error(:custom_error, [], error_info: error_info)
+        rescue
+          e in ErlangError -> e
+        end
+
+      assert %ErlangError{original: :custom_error} = exception
+      assert Exception.message(exception) == "Erlang error: :custom_error: #{detail}"
+    end
+
+    test "custom Erlang error in a mixed rescue list" do
+      detail = "the input uses an unsupported version"
+      error_info = %{module: __MODULE__, cause: detail}
+
+      exception =
+        try do
+          :erlang.error(:custom_error, [], error_info: error_info)
+        rescue
+          e in [ArithmeticError, ErlangError] -> e
+        end
+
+      assert %ErlangError{original: :custom_error} = exception
+      assert Exception.message(exception) == "Erlang error: :custom_error: #{detail}"
+    end
+
     test "badarg on erlang" do
       assert message(:erlang, & &1.element("foo", "bar")) == """
              errors were found at the given arguments:
@@ -1081,12 +1126,36 @@ defmodule ExceptionTest do
              """
     end
 
+    test "formats general details after argument errors" do
+      error_info = %{module: __MODULE__, function: :format_argument_and_general_errors}
+      raise_error = fn reason -> :erlang.error(reason, [:value], error_info: error_info) end
+
+      assert message(:badarg, raise_error) ==
+               "errors were found at the given arguments:\n\n" <>
+                 "  * 1st argument: invalid value\n\n" <>
+                 "expected a λ value"
+    end
+
     test "system_limit on counters" do
       assert message(:counters, & &1.new(123_456_789_123_456_789_123_456_789, [])) == """
              a system limit has been reached due to errors at the given arguments:
 
                * 1st argument: counters array size reached a system limit
              """
+    end
+
+    test "formats charlist reasons" do
+      error_info = %{module: __MODULE__, function: :format_charlist_reason}
+      raise_error = fn reason -> :erlang.error(reason, [:value], error_info: error_info) end
+
+      expected = """
+      invalid λ:
+
+        * 1st argument: invalid value
+      """
+
+      assert message(:badarg, raise_error) == expected
+      assert message(:system_limit, raise_error) == expected
     end
   end
 
@@ -1110,9 +1179,21 @@ defmodule ExceptionTest do
     end
   end
 
+  def format_charlist_reason(_reason, _stacktrace) do
+    %{1 => "invalid value", reason: ~c"invalid λ"}
+  end
+
   def dummy_error_extras(_exception, _stacktrace), do: %{general: "foo"}
+
+  def format_error(:custom_error, [{_, _, _, location} | _]) do
+    %{general: location[:error_info].cause}
+  end
 
   def dummy_error_chardata(_exception, _stacktrace) do
     %{general: ~c"this is " ++ [~c"chardata"], reason: ~c"this " ++ [~c"too"]}
+  end
+
+  def format_argument_and_general_errors(_reason, _stacktrace) do
+    %{1 => "invalid value", general: ~c"expected a λ value"}
   end
 end

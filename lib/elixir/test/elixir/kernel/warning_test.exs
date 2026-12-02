@@ -75,6 +75,42 @@ defmodule Kernel.WarningTest do
     )
   end
 
+  test "warnings from caller code passed to a generated remote macro call" do
+    output =
+      capture_compile("""
+      defmodule Kernel.WarningTest.GeneratedRemoteMacro do
+        defmacro wrap(expr) do
+          quote do
+            unused_generated = 1
+            unquote(expr)
+          end
+        end
+
+        defmacro generated(expr) do
+          quote generated: true do
+            require Kernel.WarningTest.GeneratedRemoteMacro
+            Kernel.WarningTest.GeneratedRemoteMacro.wrap(unquote(expr))
+          end
+        end
+      end
+
+      defmodule Kernel.WarningTest.GeneratedRemoteMacroCaller do
+        alias Kernel.WarningTest.GeneratedRemoteMacro
+        require GeneratedRemoteMacro
+
+        def run do
+          GeneratedRemoteMacro.generated(fn ->
+            unused_caller = 1
+            :ok
+          end)
+        end
+      end
+      """)
+
+    assert output =~ ~s(variable "unused_caller" is unused)
+    refute output =~ ~s(variable "unused_generated" is unused)
+  end
+
   test "outdented heredoc" do
     assert_warn_eval(
       ["nofile:2:3", "outdented heredoc line"],
@@ -277,6 +313,70 @@ defmodule Kernel.WarningTest do
     )
   after
     purge(Sample)
+  end
+
+  test "warnings from caller code in generated macro argument containers" do
+    output =
+      capture_compile("""
+      defmodule Kernel.WarningTest.GeneratedContainerMacro do
+        defmacro passthrough(arg) do
+          quote do
+            unused_generated = 1
+            unquote(arg)
+          end
+        end
+
+        defmacro in_list(code) do
+          quote generated: true do
+            import Kernel.WarningTest.GeneratedContainerMacro, only: [passthrough: 1]
+            passthrough([unquote(code)])
+          end
+        end
+
+        defmacro in_pair(code) do
+          quote generated: true do
+            import Kernel.WarningTest.GeneratedContainerMacro, only: [passthrough: 1]
+            passthrough({unquote(code), :tag})
+          end
+        end
+
+        defmacro in_body(code) do
+          quote generated: true do
+            if is_atom(:tag), do: unquote(code)
+          end
+        end
+      end
+
+      defmodule Kernel.WarningTest.GeneratedContainerCaller do
+        import Kernel.WarningTest.GeneratedContainerMacro
+
+        def list do
+          in_list(fn ->
+            unused_list = 1
+            :ok
+          end)
+        end
+
+        def pair do
+          in_pair(fn ->
+            unused_pair = 1
+            :ok
+          end)
+        end
+
+        def body do
+          in_body(fn ->
+            unused_body = 1
+            :ok
+          end)
+        end
+      end
+      """)
+
+    assert output =~ ~s(variable "unused_list" is unused)
+    assert output =~ ~s(variable "unused_pair" is unused)
+    assert output =~ ~s(variable "unused_body" is unused)
+    refute output =~ ~s(variable "unused_generated" is unused)
   end
 
   test "unused variable that could be pinned" do
@@ -484,7 +584,7 @@ defmodule Kernel.WarningTest do
     message = "code block contains unused literal \"oops\""
 
     assert_warn_eval(
-      ["nofile:1\n", message],
+      ["nofile:1:1\n", message],
       """
       "oops"
       :ok
@@ -492,7 +592,7 @@ defmodule Kernel.WarningTest do
     )
 
     assert_warn_eval(
-      ["nofile:1\n", message],
+      ["nofile:1:4\n", message],
       """
       fn ->
         "oops"

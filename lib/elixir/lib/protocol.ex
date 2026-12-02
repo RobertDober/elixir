@@ -509,12 +509,43 @@ defmodule Protocol do
   def extract_impls(protocol, paths) when is_atom(protocol) do
     prefix = Atom.to_charlist(protocol) ++ [?.]
 
-    extract_matching_by_attribute(paths, prefix, fn _mod, attributes ->
+    extract_matching_by_attribute(paths, prefix, fn mod, attributes ->
       case attributes[:__impl__] do
-        [protocol: ^protocol, for: for] -> for
-        _ -> nil
+        [protocol: ^protocol, for: for] ->
+          for
+
+        _ ->
+          warn_on_built_in_shadow(protocol, mod, prefix)
+          nil
       end
     end)
+  end
+
+  # Unconsolidated protocols dispatch to any module named after a
+  # built-in type, even if it is not an implementation, while
+  # consolidated protocols only dispatch to implementations.
+  defp warn_on_built_in_shadow(protocol, mod, prefix) do
+    with true <- mod != protocol,
+         rest = :lists.nthtail(length(prefix), Atom.to_charlist(mod)),
+         type = List.to_atom([?E, ?l, ?i, ?x, ?i, ?r, ?.] ++ rest),
+         true <- Keyword.has_key?(built_in(), type) do
+      # We cannot use the inspect protocol while consolidating
+      mod = Macro.inspect_atom(:literal, mod)
+      protocol = Macro.inspect_atom(:literal, protocol)
+      type = Macro.inspect_atom(:literal, type)
+
+      IO.warn(
+        "module " <>
+          mod <>
+          " is not an implementation of protocol " <>
+          protocol <>
+          " but it is named after the built-in type " <>
+          type <>
+          ". Either define it with defimpl " <>
+          protocol <> ", for: " <> type <> " or move it to another namespace",
+        []
+      )
+    end
   end
 
   defp extract_matching_by_attribute(paths, prefix, callback) do
@@ -662,18 +693,29 @@ defmodule Protocol do
         protocol_funs = get_protocol_functions(protocol_def)
 
         protocol_def = change_protocol(protocol_def, types)
-        select_impl = change_select_impl(select_impl, protocol, types, protocol_funs)
-        dispatch_impl = change_dispatch_impl(dispatch_impl)
+
+        select_impl =
+          change_select_impl(select_impl, protocol, types, fallback_to_any?, protocol_funs)
+
+        dispatch_impl = change_dispatch_impl(dispatch_impl, fallback_to_any?)
 
         select_struct =
-          change_select_struct(select_struct, protocol, types, structs, protocol_funs)
+          change_select_struct(select_struct, protocol, structs, fallback_to_any?, protocol_funs)
 
         definitions = [protocol_def, select_impl, dispatch_impl, select_struct] ++ definitions
 
         checker =
           if checker do
             update_in(checker.exports, fn exports ->
-              signatures = new_signatures(definitions, protocol_funs, protocol, types, structs)
+              signatures =
+                new_signatures(
+                  definitions,
+                  protocol_funs,
+                  protocol,
+                  types,
+                  structs,
+                  fallback_to_any?
+                )
 
               for {fun, info} <- exports do
                 if sig = Map.get(signatures, fun) do
@@ -708,7 +750,7 @@ defmodule Protocol do
     end
   end
 
-  defp new_signatures(definitions, protocol_funs, protocol, types, structs) do
+  defp new_signatures(definitions, protocol_funs, protocol, types, structs, fallback_to_any?) do
     alias Module.Types.Descr
     types_minus_any = List.delete(types, Any)
 
@@ -720,7 +762,7 @@ defmodule Protocol do
     {domain, impl_for, impl_for!} =
       case clauses do
         [] ->
-          if Any in types do
+          if fallback_to_any? do
             clauses = [{[Descr.term()], Descr.atom([__concat__(protocol, Any)])}]
             {Descr.term(), clauses, clauses}
           else
@@ -742,7 +784,7 @@ defmodule Protocol do
 
           not_domain = Descr.opt_negation(domain)
 
-          if Any in types do
+          if fallback_to_any? do
             clauses =
               clauses ++ [{[not_domain], Descr.atom([__concat__(protocol, Any)])}]
 
@@ -785,8 +827,10 @@ defmodule Protocol do
     {{:__protocol__, 1}, :def, meta, clauses}
   end
 
-  defp change_select_impl({_name, _kind, meta, _clauses}, protocol, types, functions) do
-    fallback = if Any in types, do: impl_tuple_for(protocol, Any, functions, meta)
+  # When falling back to Any, we always dispatch to the Any implementation,
+  # even if it is not defined, which matches the unconsolidated behaviour.
+  defp change_select_impl({_name, _kind, meta, _clauses}, protocol, types, any?, functions) do
+    fallback = if any?, do: impl_tuple_for(protocol, Any, functions, meta)
     line = meta[:line]
 
     clauses =
@@ -801,7 +845,7 @@ defmodule Protocol do
     {{:__select_impl__, 1}, :defp, meta, clauses}
   end
 
-  defp change_dispatch_impl({_name, _kind, meta, _clauses}) do
+  defp change_dispatch_impl({_name, _kind, meta, _clauses}, any?) do
     term = {:term, [version: -1], __MODULE__}
     index = {:index, [version: -2], __MODULE__}
     fun = {:_fun, [version: -3], __MODULE__}
@@ -809,18 +853,24 @@ defmodule Protocol do
     impl = {:impl, [version: -5], __MODULE__}
 
     body =
-      quote generated: true do
-        case __select_impl__(unquote(term)) do
-          nil -> __raise_undefined__(unquote(term))
-          unquote(impl) -> :erlang.element(unquote(index), unquote(impl))
+      if any? do
+        quote generated: true do
+          :erlang.element(unquote(index), __select_impl__(unquote(term)))
+        end
+      else
+        quote generated: true do
+          case __select_impl__(unquote(term)) do
+            nil -> __raise_undefined__(unquote(term))
+            unquote(impl) -> :erlang.element(unquote(index), unquote(impl))
+          end
         end
       end
 
     {{:__dispatch_impl__, 4}, :defp, meta, [{meta, [term, index, fun, arity], [], body}]}
   end
 
-  defp change_select_struct({_name, _kind, meta, _clauses}, protocol, types, structs, functions) do
-    fallback = if Any in types, do: impl_tuple_for(protocol, Any, functions, meta)
+  defp change_select_struct({_name, _kind, meta, _clauses}, protocol, structs, any?, functions) do
+    fallback = if any?, do: impl_tuple_for(protocol, Any, functions, meta)
     clauses = for struct <- structs, do: each_struct_clause_for(struct, protocol, functions, meta)
     clauses = clauses ++ [fallback_clause_for(fallback, protocol, meta)]
 
@@ -1018,10 +1068,16 @@ defmodule Protocol do
 
         @doc false
         @spec impl_for(term) :: atom | nil
-        Kernel.def impl_for(data) do
-          case __select_impl__(data) do
-            nil -> nil
-            impl -> elem(impl, 0)
+        if any_impl_for do
+          Kernel.def impl_for(data) do
+            elem(__select_impl__(data), 0)
+          end
+        else
+          Kernel.def impl_for(data) do
+            case __select_impl__(data) do
+              nil -> nil
+              impl -> elem(impl, 0)
+            end
           end
         end
 
@@ -1100,31 +1156,38 @@ defmodule Protocol do
       unquote(select_impl_fallback)
 
       @compile {:inline, __dispatch_impl__: 4}
-      Kernel.defp __dispatch_impl__(term, _index, fun, arity) do
-        case impl_for(term) do
-          nil -> __raise_undefined__(term)
-          module -> :erlang.make_fun(module, fun, arity)
-        end
-      end
-
       @doc false
       @spec impl_for!(term) :: atom
+
+      # When falling back to Any, we always dispatch to the Any
+      # implementation, even if it is not defined, so we never raise.
       if any_impl_for do
+        Kernel.defp __dispatch_impl__(term, _index, fun, arity) do
+          :erlang.make_fun(impl_for(term), fun, arity)
+        end
+
         Kernel.def impl_for!(data) do
           impl_for(data)
         end
       else
+        Kernel.defp __dispatch_impl__(term, _index, fun, arity) do
+          case impl_for(term) do
+            nil -> __raise_undefined__(term)
+            module -> :erlang.make_fun(module, fun, arity)
+          end
+        end
+
         Kernel.def impl_for!(data) do
           impl_for(data) || __raise_undefined__(data)
         end
-      end
 
-      Kernel.defp __raise_undefined__(data) do
-        raise(Protocol.UndefinedError,
-          protocol: __MODULE__,
-          value: data,
-          description: @undefined_impl_description
-        )
+        Kernel.defp __raise_undefined__(data) do
+          raise(Protocol.UndefinedError,
+            protocol: __MODULE__,
+            value: data,
+            description: @undefined_impl_description
+          )
+        end
       end
     end
   end
@@ -1192,6 +1255,7 @@ defmodule Protocol do
         @for for
 
         res = unquote(block)
+        Protocol.__check_deriving__(@protocol, @for, __ENV__)
         Module.register_attribute(__MODULE__, :__impl__, persist: true)
         @__impl__ [protocol: @protocol, for: @for]
 
@@ -1200,6 +1264,24 @@ defmodule Protocol do
       end
     end
   end
+
+  # TODO: Remove me on v2.0
+  @doc false
+  def __check_deriving__(protocol, Any, %Macro.Env{module: module} = env) do
+    if Module.defines?(module, {:__deriving__, 3}, :defmacro) and
+         not (is_atom(protocol) and macro_exported?(protocol, :__deriving__, 2)) do
+      IO.warn(
+        "defining __deriving__/3 in #{inspect(module)} is deprecated, " <>
+          "#{inspect(protocol)} must define the __deriving__/2 macro instead " <>
+          "(see Protocol.derive/3)",
+        env
+      )
+    end
+
+    :ok
+  end
+
+  def __check_deriving__(_protocol, _for, _env), do: :ok
 
   @doc false
   def __derive__(derives, for, %Macro.Env{} = env) when is_atom(for) do
@@ -1224,9 +1306,14 @@ defmodule Protocol do
       if macro_exported?(protocol, :__deriving__, 2) do
         {protocol, [for, opts]}
       else
-        # TODO: Deprecate this on Elixir v1.22+
         assert_impl!(protocol, Any, extra)
-        {__concat__(protocol, Any), [for, Macro.struct!(for, env), opts]}
+        impl = __concat__(protocol, Any)
+
+        pairs =
+          for %{field: field, default: default} <- Macro.struct_info!(for, env),
+              do: {field, default}
+
+        {impl, [for, :maps.from_list([__struct__: for] ++ pairs), opts]}
       end
 
     # Clean up variables from eval context

@@ -65,28 +65,54 @@ defmodule Module.Types.Pattern do
 
   @doc """
   Refine the dependencies of variables represented by version.
+
+  Each entry is a `{version, refinement}` tuple, where `refinement` is
+  the type the variable was intersected with, or nil if unknown.
+  Since `old_type and refinement` is the new type of the variable and
+  dependencies were already computed from `old_type`, the refinement
+  is enough to refine the patterns built from the variable, which keeps
+  the refined types smaller. See `of_changed_overrides/5`.
   """
   def of_changed([], _stack, context) do
     context
   end
 
-  def of_changed([_ | _] = versions, stack, %{vars: vars} = context) do
+  def of_changed([_ | _] = refinements, stack, %{vars: vars} = context) do
     {changed, seen} =
-      Enum.reduce(versions, {[], []}, fn version, changed_seen ->
-        %{^version => %{deps: deps}} = vars
+      Enum.reduce(refinements, {%{}, []}, fn {version, refinement}, changed_seen ->
+        %{^version => %{deps: deps} = data} = vars
+        refinement = if is_map_key(data, :stale), do: nil, else: refinement
 
         # An optimized version for of_changed_seen for the first pass
         deps
         |> Map.keys()
         |> Enum.reduce(changed_seen, fn dep_version, {changed, seen} ->
-          {[{dep_version, version} | changed], [[version | dep_version] | seen]}
+          changed =
+            Map.update(changed, dep_version, {version, refinement}, fn _ -> {version, nil} end)
+
+          {changed, [[version | dep_version] | seen]}
         end)
       end)
 
-    of_changed_deps(:maps.from_list(changed), Map.from_keys(seen, true), stack, context)
+    context = unstale_vars(refinements, context)
+    of_changed_deps(changed, Map.from_keys(seen, true), stack, context)
   end
 
-  defp of_changed_seen(deps, version, source_version, changed_seen) do
+  # The dependencies of the given variables are about to be computed from
+  # their types, so they are no longer stale
+  defp unstale_vars(refinements, context) do
+    Enum.reduce(refinements, context, fn {version, _}, context ->
+      case context.vars do
+        %{^version => %{stale: true}} ->
+          update_in(context.vars[version], &Map.delete(&1, :stale))
+
+        %{} ->
+          context
+      end
+    end)
+  end
+
+  defp of_changed_seen(deps, version, refinement, source_version, changed_seen) do
     deps
     |> Map.keys()
     |> Enum.reduce(changed_seen, fn
@@ -100,8 +126,16 @@ defmodule Module.Types.Pattern do
         edge = [version | dep_version]
 
         case seen do
-          %{^edge => _} -> {changed, seen}
-          %{} -> {Map.put(changed, dep_version, version), Map.put(seen, edge, true)}
+          %{^edge => _} ->
+            {changed, seen}
+
+          # If the dependency changed because of several variables,
+          # we compute it from all of their types.
+          %{} when is_map_key(changed, dep_version) ->
+            {Map.put(changed, dep_version, {version, nil}), Map.put(seen, edge, true)}
+
+          %{} ->
+            {Map.put(changed, dep_version, {version, refinement}), Map.put(seen, edge, true)}
         end
     end)
   end
@@ -113,56 +147,135 @@ defmodule Module.Types.Pattern do
   defp of_changed_deps(previous_changed, seen, stack, context) do
     {{changed, seen}, context} =
       Enum.reduce(previous_changed, {{%{}, seen}, context}, fn
-        {version, source_version}, {changed_seen, context} ->
-          {deps, context} = of_changed_var(version, stack, context)
-          {of_changed_seen(deps, version, source_version, changed_seen), context}
+        {version, {source_version, source_refinement}}, {changed_seen, context} ->
+          {deps, refinement, context} =
+            of_changed_var(version, source_version, source_refinement, stack, context)
+
+          # Stale variables propagate their whole types
+          {refinement, context} =
+            case context.vars do
+              %{^version => %{stale: true}} -> {nil, unstale_vars([{version, nil}], context)}
+              %{} -> {refinement, context}
+            end
+
+          {of_changed_seen(deps, version, refinement, source_version, changed_seen), context}
       end)
 
     of_changed_deps(changed, seen, stack, context)
   end
 
-  defp of_changed_var(version, stack, context) do
+  defp of_changed_var(version, source_version, source_refinement, stack, context) do
     case context.vars do
       %{^version => %{type: old_type, deps: deps, paths: paths} = data}
       when not is_map_key(data, :errored) ->
+        # Stale variables, such as widened ones, may not be a subtype of the
+        # patterns built from the source, so we use the whole source type
+        source_refinement = if is_map_key(data, :stale), do: nil, else: source_refinement
+
         try do
-          Enum.reduce(paths, {%{}, context}, fn
-            %{var: var, expr: expr, root: root, path: path}, {new_deps, context} ->
-              actual = of_pattern_tree(root, stack, context)
+          {deps, refinements, context} =
+            Enum.reduce(paths, {%{}, [], context}, fn
+              %{var: var, expr: expr, root: root, path: path}, {new_deps, refinements, context} ->
+                overrides =
+                  of_changed_overrides(root, path, version, source_version, source_refinement)
 
-              case of_pattern_var(path, actual, context) do
-                {:ok, new_type} ->
-                  # Optimization: if current type is already a subtype,
-                  # there is nothing to refine
-                  if old_type != term() and subtype?(old_type, new_type) do
-                    {new_deps, context}
-                  else
-                    case Of.refine_head_var(version, new_type, expr, stack, context) do
-                      {:ok, _type, context} ->
-                        # Return the actual deps to be recomputed
-                        {deps, context}
+                actual = of_pattern_tree(root, stack, context, overrides)
 
-                      {:error, _old_type, error_context} ->
-                        if match_error?(var, new_type) do
-                          throw(badmatch_error(var, expr, stack, context))
-                        else
-                          throw(badvar_error(var, old_type, new_type, stack, error_context))
-                        end
+                case of_pattern_var(path, actual, context) do
+                  {:ok, new_type} ->
+                    # Optimization: if current type is already a subtype,
+                    # there is nothing to refine
+                    if old_type != term() and subtype?(old_type, new_type) do
+                      {new_deps, refinements, context}
+                    else
+                      case Of.refine_head_var(version, new_type, expr, stack, context) do
+                        {:ok, _type, context} ->
+                          # Return the actual deps to be recomputed
+                          {deps, [new_type | refinements], context}
+
+                        {:error, _old_type, error_context} ->
+                          if match_error?(var, new_type) do
+                            throw(badmatch_error(var, expr, stack, context))
+                          else
+                            throw(badvar_error(var, old_type, new_type, stack, error_context))
+                          end
+                      end
                     end
-                  end
 
-                :error ->
-                  throw(badmatch_error(var, expr, stack, context))
-              end
-          end)
+                  :error ->
+                    throw(badmatch_error(var, expr, stack, context))
+                end
+            end)
+
+          # The refinement is propagated to the next variables
+          # only if the variable was refined once
+          case refinements do
+            [refinement] -> {deps, refinement, context}
+            _ -> {deps, nil, context}
+          end
         catch
-          context -> {%{}, context}
+          context -> {%{}, nil, context}
         end
 
       _ ->
-        {%{}, context}
+        {%{}, nil, context}
     end
   end
+
+  # When the variable is the whole pattern (the path is empty), we compute
+  # the pattern from the refinement of the source variable instead of its
+  # type. This is exact because the type of the variable has already been
+  # computed from the pattern built with the previous type of the source,
+  # and pattern constructors distribute over intersections:
+  #
+  #     var and pattern(old and refinement) = var and pattern(refinement)
+  #
+  # For the same reason, if the variable itself is part of the pattern,
+  # as in `%{key: value} = var`, we can consider it as term(), since
+  # `var and (pattern and var)` is the same as `var and pattern`.
+  # Keeping the pattern small also keeps the refinement we propagate
+  # to the next variables small.
+  #
+  # Guards in the pattern are computed from the types in the context,
+  # as before, so they are not affected.
+  #
+  # Projections (non-empty paths) do not distribute over intersections,
+  # except when the refinement only constrains the projected path, as in
+  # refining `var` by `%{..., key: type}` when the path is `[key: :key]`.
+  # In such cases, `project(old and refinement) = project(old) and
+  # project(refinement)`, and the variable already is a subtype of
+  # `project(old)`. Otherwise, projections use the whole types.
+  defp of_changed_overrides(_root, [], version, _source_version, nil),
+    do: %{version => term()}
+
+  defp of_changed_overrides(_root, [], version, source_version, refinement),
+    do: %{version => term(), source_version => refinement}
+
+  defp of_changed_overrides({:var, source_version}, path, _version, source_version, refinement)
+       when refinement != nil do
+    if of_changed_only_path?(path, refinement),
+      do: %{source_version => refinement},
+      else: %{}
+  end
+
+  defp of_changed_overrides(_root, _path, _version, _source_version, _refinement),
+    do: %{}
+
+  defp of_changed_only_path?([], _type), do: true
+
+  # The type only constrains the key if it is the open map `%{..., key: value}`,
+  # which we check by building said map from the value at key.
+  defp of_changed_only_path?([{:key, key} | path], type) do
+    case map_fetch_key(type, key) do
+      {false, value} ->
+        open_map([{key, {value, false}}]) == type and of_changed_only_path?(path, value)
+
+      _ ->
+        false
+    end
+  end
+
+  defp of_changed_only_path?(_path, _type), do: false
 
   @doc """
   Handles patterns and guards at once.
@@ -334,7 +447,7 @@ defmodule Module.Types.Pattern do
            of_pattern_intersect(args, 0, [], pattern_info, tag, stack, context),
          {:ok, changed, context} <-
            of_pattern_refine(types, pattern_info, tag, stack, context) do
-      context = of_changed(Map.keys(changed), stack, context)
+      context = of_changed(Map.to_list(changed), stack, context)
       versions = for {version, false, _node} <- pattern_info, do: version
       {of_pattern_tree(tree, stack, context), versions, context}
     else
@@ -417,7 +530,8 @@ defmodule Module.Types.Pattern do
             throw(badpattern_error(expr, index, tag, stack, context))
         end
 
-      {Map.put(changed, version, true), context}
+      # Changed variables are propagated with their whole types
+      {Map.put(changed, version, nil), context}
     end)
   catch
     context -> {:error, error_vars(pattern_info, context)}
@@ -531,10 +645,12 @@ defmodule Module.Types.Pattern do
   end
 
   # Receives the pattern tree and the context and returns a concrete type.
-  defp of_pattern_tree(descr, _stack, _context) when is_descr(descr),
+  defp of_pattern_tree(tree, stack, context, overrides \\ %{})
+
+  defp of_pattern_tree(descr, _stack, _context, _overrides) when is_descr(descr),
     do: descr
 
-  defp of_pattern_tree({:guard, name, polarity, guard, expr}, stack, context) do
+  defp of_pattern_tree({:guard, name, polarity, guard, expr}, stack, context, _overrides) do
     {type, _context} = of_guard(guard, term(), expr, stack, context)
 
     # This logic mirrors the code in `Apply.compare`
@@ -550,51 +666,57 @@ defmodule Module.Types.Pattern do
     end
   end
 
-  defp of_pattern_tree({:tuple, entries}, stack, context) do
-    tuple(Enum.map(entries, &of_pattern_tree(&1, stack, context)))
+  defp of_pattern_tree({:tuple, entries}, stack, context, overrides) do
+    tuple(Enum.map(entries, &of_pattern_tree(&1, stack, context, overrides)))
   end
 
-  defp of_pattern_tree({:open_map, static, dynamic}, stack, context) do
+  defp of_pattern_tree({:open_map, static, dynamic}, stack, context, overrides) do
     dynamic =
       Enum.map(dynamic, fn {key, value} ->
-        {key, {of_pattern_tree(value, stack, context), false}}
+        {key, {of_pattern_tree(value, stack, context, overrides), false}}
       end)
 
     open_map(static ++ dynamic)
   end
 
-  defp of_pattern_tree({:closed_map, static, dynamic}, stack, context) do
+  defp of_pattern_tree({:closed_map, static, dynamic}, stack, context, overrides) do
     dynamic =
       Enum.map(dynamic, fn {key, value} ->
-        {key, {of_pattern_tree(value, stack, context), false}}
+        {key, {of_pattern_tree(value, stack, context, overrides), false}}
       end)
 
     closed_map(static ++ dynamic)
   end
 
-  defp of_pattern_tree({:non_empty_list, [head | tail], suffix}, stack, context) do
+  defp of_pattern_tree({:non_empty_list, [head | tail], suffix}, stack, context, overrides) do
     tail
     |> Enum.reduce(
-      of_pattern_tree(head, stack, context),
-      &opt_union(of_pattern_tree(&1, stack, context), &2)
+      of_pattern_tree(head, stack, context, overrides),
+      &opt_union(of_pattern_tree(&1, stack, context, overrides), &2)
     )
-    |> non_empty_list(of_pattern_tree(suffix, stack, context))
+    |> non_empty_list(of_pattern_tree(suffix, stack, context, overrides))
   end
 
-  defp of_pattern_tree({:intersection, entries}, stack, context) do
+  defp of_pattern_tree({:intersection, entries}, stack, context, overrides) do
     entries
-    |> Enum.map(&of_pattern_tree(&1, stack, context))
+    |> Enum.map(&of_pattern_tree(&1, stack, context, overrides))
     |> Enum.reduce(&opt_intersection/2)
   end
 
-  defp of_pattern_tree({:var, version}, _stack, context) do
-    case context do
-      %{vars: %{^version => %{type: type}}} -> type
-      _ -> term()
+  defp of_pattern_tree({:var, version}, _stack, context, overrides) do
+    case overrides do
+      %{^version => type} ->
+        type
+
+      %{} ->
+        case context do
+          %{vars: %{^version => %{type: type}}} -> type
+          _ -> term()
+        end
     end
   end
 
-  defp of_pattern_tree(:key, _stack, _context) do
+  defp of_pattern_tree(:key, _stack, _context, _overrides) do
     term()
   end
 
@@ -628,7 +750,10 @@ defmodule Module.Types.Pattern do
 
   def of_match_var({:^, _meta, [{_, meta, _}]}, expected, expr, stack, context) do
     version = Keyword.fetch!(meta, :version)
-    {type, _refined?, context} = Of.refine_body_var(version, expected, expr, stack, context)
+    {type, refined?, context} = Of.refine_body_var(version, expected, expr, stack, context)
+
+    # Pinned variables are refined without propagating to their dependencies
+    context = if refined?, do: Of.stale_var(version, context), else: context
     {type, context}
   end
 
@@ -1059,12 +1184,12 @@ defmodule Module.Types.Pattern do
   @atom_false atom([false])
 
   defp of_guards([], changed, _vars, _tag, stack, context) do
-    context = of_changed(Map.keys(changed), stack, context)
+    context = of_changed(Map.to_list(changed), stack, context)
     {true, false, context}
   end
 
   defp of_guards([true], changed, _vars, _tag, stack, context) do
-    context = of_changed(Map.keys(changed), stack, context)
+    context = of_changed(Map.to_list(changed), stack, context)
     {true, false, context}
   end
 
@@ -1081,7 +1206,7 @@ defmodule Module.Types.Pattern do
 
     {precise?, errored?, context} = of_guards(guards, tag, stack, context)
     {%{vars: vars, changed: changed}, context} = pop_pattern_info(context)
-    context = of_changed(Map.keys(changed), stack, context)
+    context = of_changed(Map.to_list(changed), stack, context)
     {is_map(vars) and precise?, errored?, context}
   end
 
@@ -1233,6 +1358,11 @@ defmodule Module.Types.Pattern do
     Apply.remote(mod, fun, args, expected, call, stack, context, &of_guard/5)
   end
 
+  def of_guard({name, _meta, var_context} = var, expected, expr, stack, context)
+      when name in [:__CALLER__, :__STACKTRACE__] and is_atom(var_context) do
+    Module.Types.Expr.of_expr(var, expected, expr, stack, context)
+  end
+
   # var
   def of_guard({_, meta, _} = var, expected, expr, stack, context) when is_var(var) do
     version = Keyword.fetch!(meta, :version)
@@ -1246,7 +1376,8 @@ defmodule Module.Types.Pattern do
           is_map(vars) and not is_map_key(vars, version) and
             not list_subpattern?(version, context) and vars
 
-        changed = Map.put(changed, version, [])
+        # Changed variables are propagated with their whole types
+        changed = Map.put(changed, version, nil)
         pattern_info = %{pattern_info | vars: vars, changed: changed}
         context = %{context | pattern_info: pattern_info}
 
@@ -1268,8 +1399,8 @@ defmodule Module.Types.Pattern do
     end
   end
 
-  defp of_compare(fun, polarity, {_, meta, _} = var, other_side, call, stack, context)
-       when is_var(var) do
+  defp of_compare(fun, polarity, {name, meta, _} = var, other_side, call, stack, context)
+       when is_var(var) and name not in [:__CALLER__, :__STACKTRACE__] do
     version = Keyword.fetch!(meta, :version)
 
     # Add a new path node to the current variable
@@ -1684,66 +1815,12 @@ defmodule Module.Types.Pattern do
   end
 
   def format_diagnostic({:badguard, info, guard, type, context}) do
-    {expr, message} =
+    {expr, message, hints} =
       with {{:case, meta, expr, type}, _} <- info,
            {:case, op} <- meta[:type_check],
            true <- op in [:||, :!, :"!!", :&&, :if, :unless] do
-        message =
-          case op do
-            :|| ->
-              additional =
-                with {:case, meta, [_, _]} <- expr,
-                     {:case, :||} <- meta[:type_check] do
-                  "(shown as ... below) "
-                else
-                  _ -> ""
-                end
-
-              """
-              the right-hand side of || #{additional}will never execute:
-
-                  #{expr_to_string({:||, [], [expr, {:..., [], []}]}) |> indent(4)}
-
-              because the left-hand side always evaluates to:
-
-                  #{to_quoted_string(type) |> indent(4)}
-              """
-
-            :! ->
-              """
-              the following conditional expression:
-
-                  #{expr_to_string({:!, [], [expr]}) |> indent(4)}
-
-              will always evaluate to false because its inner expression has type:
-
-                  #{to_quoted_string(type) |> indent(4)}
-              """
-
-            :"!!" ->
-              """
-              the following conditional expression:
-
-                  #{expr_to_string({:!, [], [{:!, [], [expr]}]}) |> indent(4)}
-
-              will always evaluate to true because its inner expression has type:
-
-                  #{to_quoted_string(type) |> indent(4)}
-              """
-
-            _ ->
-              """
-              the following conditional expression:
-
-                  #{expr_to_string(expr) |> indent(4)}
-
-              will always evaluate to:
-
-                  #{to_quoted_string(type) |> indent(4)}
-              """
-          end
-
-        {expr, message}
+        {message, hints} = conditional_message(op, true, expr, type)
+        {expr, message, hints}
       else
         _ ->
           {guard,
@@ -1755,14 +1832,14 @@ defmodule Module.Types.Pattern do
            because it returns type:
 
                #{to_quoted_string(type) |> indent(4)}
-           """}
+           """, []}
       end
 
     traces = collect_traces(expr, context)
 
     %{
       details: %{typing_traces: traces},
-      message: IO.iodata_to_binary([message, format_traces(traces)])
+      message: IO.iodata_to_binary([message, format_traces(traces), format_hints(hints)])
     }
   end
 
@@ -1809,76 +1886,49 @@ defmodule Module.Types.Pattern do
   end
 
   def format_diagnostic({:redundant, {info, args}, expected, _types, previous, context}) do
-    traces = collect_traces(args, context)
-
-    message =
+    {to_trace, message, hints} =
       with {_op, meta, expr, type} <- info,
            true <- previous_subtype?(expected, previous) do
         case meta[:type_check] do
-          {:case, :||} ->
-            """
-            the right-hand side of || will always execute:
-
-                #{expr_to_string({:||, [], [expr, {:..., [], []}]}) |> indent(4)}
-
-            because the left-hand side always evaluates to:
-
-                #{to_quoted_string(type) |> indent(4)}
-            """
-
-          {:case, :!} ->
-            """
-            the following conditional expression:
-
-                #{expr_to_string({:!, [], [expr]}) |> indent(4)}
-
-            will always evaluate to true because its inner expression has type:
-
-                #{to_quoted_string(type) |> indent(4)}
-            """
-
-          {:case, :"!!"} ->
-            """
-            the following conditional expression:
-
-                #{expr_to_string({:!, [], [{:!, [], [expr]}]}) |> indent(4)}
-
-            will always evaluate to false because its inner expression has type:
-
-                #{to_quoted_string(type) |> indent(4)}
-            """
+          {:case, op} when op in [:||, :!, :"!!", :&&, :if, :unless] ->
+            {message, hints} = conditional_message(op, false, expr, type)
+            {expr, message, hints}
 
           _ ->
-            """
-            the following clause cannot match because the previous clauses already matched all possible values:
+            {args,
+             """
+             the following clause cannot match because the previous clauses already matched all possible values:
 
-                #{args_to_string(args) |> indent(4)} ->
+                 #{args_to_string(args) |> indent(4)} ->
 
-            it attempts to match on the result of:
+             it attempts to match on the result of:
 
-                #{expr_to_string(expr) |> indent(4)}
+                 #{expr_to_string(expr) |> indent(4)}
 
-            which has the already matched type:
+             which has the already matched type:
 
-                #{to_quoted_string(type) |> indent(4)}
-            """
+                 #{to_quoted_string(type) |> indent(4)}
+             """, []}
         end
       else
         _ ->
-          """
-          the following clause is redundant:
+          {args,
+           """
+           the following clause is redundant:
 
-              #{args_to_string(args) |> indent(4)} ->
+               #{args_to_string(args) |> indent(4)} ->
 
-          previous clauses have already matched on the following types:
+           previous clauses have already matched on the following types:
 
-              #{previous_to_string(previous)}
-          """
+               #{previous_to_string(previous)}
+           """, []}
       end
+
+    traces = collect_traces(to_trace, context)
 
     %{
       details: %{typing_traces: traces},
-      message: IO.iodata_to_binary([message, format_traces(traces)])
+      message: IO.iodata_to_binary([message, format_traces(traces), format_hints(hints)])
     }
   end
 
@@ -1910,19 +1960,24 @@ defmodule Module.Types.Pattern do
   # $ typep match_pattern =
   #     {:with or :for or :match, pattern, type}
   def format_diagnostic({:badpattern, meta, index, tag, context}) do
-    {to_trace, message, hints} = badpattern(tag, index)
-    traces = collect_traces(to_trace, context)
+    case badpattern(tag, index) do
+      {to_trace, message, hints} ->
+        traces = collect_traces(to_trace, context)
 
-    hints =
-      case Keyword.get(meta, :type_check) do
-        {:impl, _} = impl -> [impl | hints]
-        _ -> hints
-      end
+        hints =
+          case Keyword.get(meta, :type_check) do
+            {:impl, _} = impl -> [impl | hints]
+            _ -> hints
+          end
 
-    %{
-      details: %{typing_traces: traces},
-      message: IO.iodata_to_binary([message, format_traces(traces), format_hints(hints)])
-    }
+        %{
+          details: %{typing_traces: traces},
+          message: IO.iodata_to_binary([message, format_traces(traces), format_hints(hints)])
+        }
+
+      nil ->
+        nil
+    end
   end
 
   defp badpattern({{:def, _kind, _fun, types}, args, _guards}, index) when is_integer(index) do
@@ -1947,45 +2002,56 @@ defmodule Module.Types.Pattern do
        because it is expected to receive type:
 
            #{to_quoted_string(type) |> indent(4)}
-       """, [:dead_code]}
+       """, [{:dead_code, "this clause"}]}
     end
   end
 
   defp badpattern({{:case, meta, expr, type}, args}, _index) do
     case meta[:type_check] do
-      {:case, op} ->
-        message =
-          cond do
-            op in [:and, :or] ->
-              {first_message, second_message} =
-                case booleaness(type) do
-                  {true, _} -> {" will always succeed", "because it evaluates to"}
-                  {false, _} -> {" will never succeed", "because it evaluates to"}
-                  :none -> {" will always fail", "because it evaluates to"}
-                  _ -> {"", "will always evaluate to"}
-                end
+      {:case, op} when op in [:and, :or] and args == [false] ->
+        if booleaness(type) == :none do
+          message = """
+          the left side of "#{op}" is incompatible with its expected type:
 
-              """
-              the following conditional expression#{first_message}:
+              #{expr_to_string({op, [], [expr, {:..., [], []}]}) |> indent(4)}
 
-                  #{expr_to_string(expr) |> indent(4)}
+          it is expected to be a boolean but it has type:
 
-              #{second_message}:
+              #{to_quoted_string(type) |> indent(4)}
+          """
 
-                  #{to_quoted_string(type) |> indent(4)}
-              """
+          {expr, message, []}
+        else
+          {message, hints} = conditional_message(op, true, expr, type)
+          {expr, message, hints}
+        end
 
-            true ->
-              """
-              the following conditional expression:
+      # If the left side is not a boolean, both false and true clauses
+      # fail, but it is reported only once (by the false clause above)
+      {:case, op} when op in [:and, :or] and args == [true] ->
+        if booleaness(type) == :none do
+          nil
+        else
+          {message, hints} = conditional_message(op, false, expr, type)
+          {expr, message, hints}
+        end
 
-                  #{expr_to_string(expr) |> indent(4)}
+      # Boolean expressions given to `if`, `unless`, `!`, `and`, and `or`
+      # are optimized to match on false and true
+      {:case, op} when args in [[false], [true]] ->
+        {message, hints} = conditional_message(op, args == [false], expr, type)
+        {expr, message, hints}
 
-              will always evaluate to:
+      {:case, _op} ->
+        message = """
+        the following conditional expression:
 
-                  #{to_quoted_string(type) |> indent(4)}
-              """
-          end
+            #{expr_to_string(expr) |> indent(4)}
+
+        will always evaluate to:
+
+            #{to_quoted_string(type) |> indent(4)}
+        """
 
         {expr, message, []}
 
@@ -2003,12 +2069,12 @@ defmodule Module.Types.Pattern do
          which has type:
 
              #{to_quoted_string(type) |> indent(4)}
-         """, [:dead_code]}
+         """, [{:dead_code, "this clause"}]}
     end
   end
 
   defp badpattern({{op, type}, args}, index) when op in [:try_else, :with_else] do
-    arg = Enum.fetch!(args, index)
+    arg = fetch_head_arg!(args, index)
 
     {arg,
      """
@@ -2019,11 +2085,11 @@ defmodule Module.Types.Pattern do
      it is expected to match on type:
 
          #{to_quoted_string(type) |> indent(4)}
-     """, [:dead_code]}
+     """, [{:dead_code, "this clause"}]}
   end
 
   defp badpattern({op, args}, index) when op in [:for_reduce, :receive, :try_catch, :fn] do
-    arg = Enum.fetch!(args, index)
+    arg = fetch_head_arg!(args, index)
 
     {arg,
      """
@@ -2047,13 +2113,89 @@ defmodule Module.Types.Pattern do
 
             #{expr_to_string(pattern) |> indent(4)}
 
-        because the right-hand side has type:
+        because the right side has type:
 
             #{to_quoted_string(type) |> indent(4)}
         """
       end
 
     {pattern, message, []}
+  end
+
+  # Clause heads with guards are stored as [{:when, meta, args ++ [guard]}]
+  defp fetch_head_arg!([{:when, _, args}], index), do: Enum.fetch!(args, index)
+  defp fetch_head_arg!(args, index), do: Enum.fetch!(args, index)
+
+  # The message (and hints) when the left side of a boolean operator, or the
+  # condition of a conditional, always evaluates to truthy (or falsy) values
+  defp conditional_message(op, truthy?, expr, type) when op in [:and, :or, :&&, :||] do
+    code = expr_to_string({op, [], [expr, {:..., [], []}]}) |> indent(4)
+    type = to_quoted_string(type) |> indent(4)
+
+    # The right side always executes when the left side
+    # is truthy for and/&& and falsy for or/||, so the left side
+    # does not contribute to the result
+    if truthy? == op in [:and, :&&] do
+      message = """
+      the left side does not contribute to the result of "#{op}":
+
+          #{code}
+
+      because it always evaluates to:
+
+          #{type}
+      """
+
+      {message, []}
+    else
+      message = """
+      the right side of "#{op}" (shown as ... below) will never execute:
+
+          #{code}
+
+      because the left side always evaluates to:
+
+          #{type}
+      """
+
+      {message, [{:dead_code, "the right side"}]}
+    end
+  end
+
+  defp conditional_message(op, truthy?, expr, type) when op in [:if, :unless] do
+    branch = if truthy? == (op == :if), do: "else", else: "do"
+
+    message = """
+    the "#{branch}" branch of "#{op}" will never execute because the following condition:
+
+        #{expr_to_string(expr) |> indent(4)}
+
+    always evaluates to:
+
+        #{to_quoted_string(type) |> indent(4)}
+    """
+
+    {message, [{:dead_code, ~s(the "#{branch}" branch)}]}
+  end
+
+  defp conditional_message(op, truthy?, expr, type) when op in [:!, :"!!"] do
+    {result, expr} =
+      case op do
+        :! -> {not truthy?, {:!, [], [expr]}}
+        :"!!" -> {truthy?, {:!, [], [{:!, [], [expr]}]}}
+      end
+
+    message = """
+    the following conditional expression:
+
+        #{expr_to_string(expr) |> indent(4)}
+
+    will always evaluate to #{result} because its inner expression has type:
+
+        #{to_quoted_string(type) |> indent(4)}
+    """
+
+    {message, []}
   end
 
   defp args_to_string(args) do

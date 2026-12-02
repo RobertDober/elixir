@@ -216,6 +216,39 @@ defmodule Mix.Tasks.Compile.ElixirTest do
       assert_received {:mix_shell, :info, ["Compiled lib/a.ex"]}
       refute_received {:mix_shell, :info, ["Compiled lib/b.ex"]}
 
+      # Deleting config file recompiles
+      File.rm!("config/config.exs")
+      Mix.ProjectStack.pop()
+      Mix.Project.push(MixTest.Case.Sample)
+      Mix.State.write_cache(Mix.Tasks.Loadconfig, [])
+      assert Mix.Tasks.Compile.Elixir.run(["--verbose"]) == {:ok, []}
+      assert_received {:mix_shell, :info, ["Compiled lib/a.ex"]}
+      refute_received {:mix_shell, :info, ["Compiled lib/b.ex"]}
+
+      # Adding config file back recompiles
+      File.write!("config/config.exs", """
+      import Config
+      config :logger, :level, :info
+      """)
+
+      assert recompile.() == {:ok, []}
+      assert_received {:mix_shell, :info, ["Compiled lib/a.ex"]}
+      refute_received {:mix_shell, :info, ["Compiled lib/b.ex"]}
+
+      # Replacing config with an older file recompiles
+      File.write!("config/config.exs", """
+      import Config
+      config :logger, :level, :error
+      """)
+
+      File.touch!("config/config.exs", @old_time)
+      Mix.ProjectStack.pop()
+      Mix.Project.push(MixTest.Case.Sample)
+      Mix.Tasks.Loadconfig.load_compile("config/config.exs")
+      assert Mix.Tasks.Compile.Elixir.run(["--verbose"]) == {:ok, []}
+      assert_received {:mix_shell, :info, ["Compiled lib/a.ex"]}
+      refute_received {:mix_shell, :info, ["Compiled lib/b.ex"]}
+
       # Removing config recompiles
       File.write!("config/config.exs", """
       import Config
@@ -960,12 +993,36 @@ defmodule Mix.Tasks.Compile.ElixirTest do
 
     in_fixture("no_mixfile", fn ->
       Mix.Project.push(MixTest.Case.Sample)
+
+      File.write!("lib/a.ex", """
+      defmodule A do
+        @callback callback() :: term()
+        def fun, do: :ok
+      end
+      """)
+
+      File.write!("lib/b.ex", """
+      defmodule B do
+        @behaviour A
+        def callback, do: :ok
+        def run, do: A.fun()
+      end
+      """)
+
       assert Mix.Tasks.Compile.Elixir.run([]) == {:ok, []}
       assert File.regular?("_build/dev/lib/sample/ebin/Elixir.A.beam")
       assert Code.ensure_loaded?(A)
 
       File.rm!("lib/a.ex")
-      assert Mix.Tasks.Compile.Elixir.run([]) == {:ok, []}
+
+      output =
+        capture_io(:stderr, fn ->
+          assert {:ok, [_, _]} = Mix.Tasks.Compile.Elixir.run([])
+        end)
+
+      assert output =~ "A.fun/0 is undefined (module A is not available"
+      assert output =~ "@behaviour A does not exist (in module B)"
+
       refute File.regular?("_build/dev/lib/sample/ebin/Elixir.A.beam")
       refute Code.ensure_loaded?(A)
       refute String.contains?(File.read!("_build/dev/lib/sample/.mix/compile.elixir"), "Elixir.A")
@@ -973,6 +1030,11 @@ defmodule Mix.Tasks.Compile.ElixirTest do
       file = Path.absname("lib/a.ex")
       assert_received {:purge, %{file: ^file, context_modules: [A], module: nil}}
       refute_received {:purge, %{context_modules: [B]}}
+
+      # The warnings are kept for subsequent compilations
+      capture_io(:stderr, fn ->
+        assert {:noop, [_, _]} = Mix.Tasks.Compile.Elixir.run([])
+      end)
     end)
   after
     Code.put_compiler_option(:tracers, [])
@@ -1133,6 +1195,112 @@ defmodule Mix.Tasks.Compile.ElixirTest do
     Code.put_compiler_option(:tracers, [])
   end
 
+  test "recompiles dependent changed modules through compile-time modules in the same file" do
+    in_fixture("no_mixfile", fn ->
+      Mix.Project.push(MixTest.Case.Sample)
+
+      File.write!("lib/a.ex", """
+      defmodule A.Helper do
+        def value, do: B.value()
+      end
+
+      defmodule A do
+        @value A.Helper.value()
+        def value, do: @value
+        def runtime, do: C.value()
+      end
+      """)
+
+      File.write!("lib/b.ex", """
+      defmodule B do
+        def value, do: :old
+      end
+      """)
+
+      File.write!("lib/c.ex", """
+      defmodule C do
+        def value, do: :old
+      end
+      """)
+
+      assert Mix.Tasks.Compile.Elixir.run(["--verbose"]) == {:ok, []}
+      assert_received {:mix_shell, :info, ["Compiled lib/a.ex"]}
+      assert_received {:mix_shell, :info, ["Compiled lib/b.ex"]}
+      assert apply(A, :value, []) == :old
+
+      # Runtime dependencies of A (as opposed to A.Helper) are not compile-time ones
+      File.write!("lib/c.ex", """
+      defmodule C do
+        def value, do: :changed
+      end
+      """)
+
+      assert Mix.Tasks.Compile.Elixir.run(["--verbose"]) == {:ok, []}
+      refute_received {:mix_shell, :info, ["Compiled lib/a.ex"]}
+      assert_received {:mix_shell, :info, ["Compiled lib/c.ex"]}
+
+      File.write!("lib/b.ex", """
+      defmodule B do
+        def value, do: :changed
+      end
+      """)
+
+      assert Mix.Tasks.Compile.Elixir.run(["--verbose"]) == {:ok, []}
+      assert_received {:mix_shell, :info, ["Compiled lib/a.ex"]}
+      assert_received {:mix_shell, :info, ["Compiled lib/b.ex"]}
+      assert apply(A, :value, []) == :changed
+    end)
+  end
+
+  test "recompiles compile-time dependents of modules recompiled in a later cycle" do
+    in_fixture("no_mixfile", fn ->
+      Mix.Project.push(MixTest.Case.Sample)
+
+      File.write!("lib/b.ex", """
+      defmodule B do
+        defstruct timeout: 1000, name: nil
+      end
+      """)
+
+      File.write!("lib/c.ex", """
+      defmodule C do
+        def new(name), do: %B{name: name}
+      end
+      """)
+
+      File.write!("lib/d.ex", """
+      defmodule D do
+        @default C.new("default")
+        def default, do: @default
+      end
+      """)
+
+      assert Mix.Tasks.Compile.Elixir.run(["--verbose"]) == {:ok, []}
+      assert apply(D, :default, []).timeout == 1000
+
+      File.write!("lib/b.ex", """
+      defmodule B do
+        defstruct timeout: 10000, name: nil
+      end
+      """)
+
+      # A new file depending at compile time on D, which is waiting on C
+      File.write!("lib/e.ex", """
+      defmodule E do
+        @default D.default()
+        def default, do: @default
+      end
+      """)
+
+      assert Mix.Tasks.Compile.Elixir.run(["--verbose"]) == {:ok, []}
+      assert_received {:mix_shell, :info, ["Compiled lib/c.ex"]}
+      assert_received {:mix_shell, :info, ["Compiled lib/d.ex"]}
+      assert_received {:mix_shell, :info, ["Compiled lib/e.ex"]}
+      assert apply(D, :default, []).timeout == 10000
+      assert apply(E, :default, []).timeout == 10000
+    end)
+  end
+
   test "recompiles dependent changed modules without beam files" do
     in_fixture("no_mixfile", fn ->
       Mix.Project.push(MixTest.Case.Sample)
@@ -1183,6 +1351,64 @@ defmodule Mix.Tasks.Compile.ElixirTest do
     end)
   end
 
+  test "recompiles compile-time dependents of protocols when implementations change" do
+    in_fixture("no_mixfile", fn ->
+      Mix.Project.push(MixTest.Case.Sample)
+
+      File.write!("lib/pr.ex", """
+      defprotocol Pr do
+        def f(x)
+      end
+      """)
+
+      File.write!("lib/impl.ex", """
+      defimpl Pr, for: Integer do
+        def f(_), do: :v1
+      end
+      """)
+
+      # A depends on the protocol directly, B through a function call
+      File.write!("lib/a.ex", """
+      defmodule A do
+        @x Pr.f(1)
+        def get, do: @x
+        def call(x), do: Pr.f(x)
+      end
+      """)
+
+      File.write!("lib/b.ex", """
+      defmodule B do
+        @x A.call(1)
+        def get, do: @x
+      end
+      """)
+
+      assert Mix.Tasks.Compile.Elixir.run(["--verbose"]) == {:ok, []}
+      assert apply(A, :get, []) == :v1
+      assert apply(B, :get, []) == :v1
+
+      Mix.shell().flush()
+      purge([A, B, Pr, Pr.Integer])
+
+      File.write!("lib/impl.ex", """
+      defimpl Pr, for: Integer do
+        def f(_), do: :v2
+      end
+      """)
+
+      force_recompilation("lib/impl.ex")
+      assert Mix.Tasks.Compile.Elixir.run(["--verbose"]) == {:ok, []}
+      assert_received {:mix_shell, :info, ["Compiled lib/impl.ex"]}
+      assert_received {:mix_shell, :info, ["Compiled lib/a.ex"]}
+      assert_received {:mix_shell, :info, ["Compiled lib/b.ex"]}
+      refute_received {:mix_shell, :info, ["Compiled lib/pr.ex"]}
+      assert apply(A, :get, []) == :v2
+      assert apply(B, :get, []) == :v2
+    end)
+  after
+    purge([A, B, Pr, Pr.Integer])
+  end
+
   test "recompiles dependent changed on conflict" do
     in_fixture("no_mixfile", fn ->
       Mix.Project.push(MixTest.Case.Sample)
@@ -1194,7 +1420,9 @@ defmodule Mix.Tasks.Compile.ElixirTest do
 
       assert capture_io(:stderr, fn ->
                File.write!("lib/a.ex", "defmodule B, do: :not_ok")
-               assert {:ok, [_]} = Mix.Tasks.Compile.Elixir.run(["--verbose"])
+
+               # One warning for the stale B.beam and another for redefining B within the same compilation
+               assert {:ok, [_, _]} = Mix.Tasks.Compile.Elixir.run(["--verbose"])
                assert_received {:mix_shell, :info, ["Compiled lib/a.ex"]}
                assert_received {:mix_shell, :info, ["Compiled lib/b.ex"]}
                purge([A, B])
@@ -1453,6 +1681,50 @@ defmodule Mix.Tasks.Compile.ElixirTest do
     end)
   after
     Code.put_compiler_option(:tracers, [])
+  end
+
+  test "recompiles modules with transitive exports tracking" do
+    in_fixture("no_mixfile", fn ->
+      Mix.Project.push(MixTest.Case.Sample)
+
+      File.write!("lib/a.ex", """
+      defmodule A do
+        defstruct [:foo]
+      end
+      """)
+
+      # B has an export dependency on A and C has an export dependency on B,
+      # so changing A's struct must recompile B and then C in another cycle
+      File.write!("lib/b.ex", """
+      defmodule B do
+        defstruct Map.keys(%:"Elixir.A"{}) -- [:__struct__]
+      end
+      """)
+
+      File.write!("lib/c.ex", """
+      defmodule C do
+        def fun, do: %B{}
+      end
+      """)
+
+      assert Mix.Tasks.Compile.Elixir.run(["--verbose"]) == {:ok, []}
+      assert_received {:mix_shell, :info, ["Compiled lib/a.ex"]}
+      assert_received {:mix_shell, :info, ["Compiled lib/b.ex"]}
+      assert_received {:mix_shell, :info, ["Compiled lib/c.ex"]}
+      purge([A, B, C])
+
+      File.write!("lib/a.ex", """
+      defmodule A do
+        defstruct [:foo_bar]
+      end
+      """)
+
+      assert Mix.Tasks.Compile.Elixir.run(["--verbose"]) == {:ok, []}
+      assert_received {:mix_shell, :info, ["Compiled lib/a.ex"]}
+      assert_received {:mix_shell, :info, ["Compiled lib/b.ex"]}
+      assert_received {:mix_shell, :info, ["Compiled lib/c.ex"]}
+      assert apply(C, :fun, []) == %{__struct__: B, foo_bar: nil}
+    end)
   end
 
   test "recompiles modules with pmap tracking" do
@@ -2117,17 +2389,29 @@ defmodule Mix.Tasks.Compile.ElixirTest do
         File.mkdir_p!("lib")
         assert Mix.Task.run("compile")
 
-        # Define a local protocol
+        # Define a local protocol and a runtime caller
         File.write!("lib/protocol.ex", """
         defprotocol Compile.Protocol do
           def foo(a, b)
         end
         """)
 
-        assert Mix.Tasks.Compile.Elixir.run([]) == {:ok, []}
+        File.write!("lib/caller.ex", """
+        defmodule Compile.Protocol.Caller do
+          def run, do: Compile.Protocol.foo(1, 2)
+        end
+        """)
+
+        message = "the Compile.Protocol protocol was not yet implemented for any type"
+
+        assert capture_io(:stderr, fn ->
+                 assert {:ok, [_]} = Mix.Tasks.Compile.Elixir.run([])
+               end) =~ message
+
+        purge_protocol(Compile.Protocol)
         mark_as_old!("_build/dev/lib/sample/consolidated/Elixir.Compile.Protocol.beam")
 
-        # Implement a local protocol
+        # Implement a local protocol, which verifies the caller again
         File.write!("lib/impl.ex", """
         defimpl Compile.Protocol, for: Integer do
           def foo(a, b), do: a + b
@@ -2135,18 +2419,26 @@ defmodule Mix.Tasks.Compile.ElixirTest do
         """)
 
         assert Mix.Tasks.Compile.Elixir.run([]) == {:ok, []}
+        purge_protocol(Compile.Protocol)
+        assert Mix.Tasks.Compile.Elixir.run([]) == {:noop, []}
 
         assert mark_as_old!("_build/dev/lib/sample/consolidated/Elixir.Compile.Protocol.beam") !=
                  @old_time
 
-        # Delete a local implementation
+        # Delete a local implementation, which verifies the caller again
         File.rm!("lib/impl.ex")
-        assert Mix.Tasks.Compile.Elixir.run([]) == {:ok, []}
+
+        assert capture_io(:stderr, fn ->
+                 assert {:ok, [_]} = Mix.Tasks.Compile.Elixir.run([])
+               end) =~ message
+
+        purge_protocol(Compile.Protocol)
 
         assert mark_as_old!("_build/dev/lib/sample/consolidated/Elixir.Compile.Protocol.beam") !=
                  @old_time
 
         # Delete a local protocol
+        File.rm!("lib/caller.ex")
         File.rm!("lib/protocol.ex")
         assert Mix.Tasks.Compile.Elixir.run([]) == {:ok, []}
         refute File.regular?("_build/dev/lib/sample/consolidated/Elixir.Compile.Protocol.beam")

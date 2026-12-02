@@ -130,6 +130,28 @@ defmodule ExUnit.AssertionsTest do
     2 = x
   end
 
+  test "assert evaluates an anonymous function before its arguments" do
+    x = :outer
+    assert (fn argument -> {x, argument} == {:outer, :inner} end).(x = :inner)
+    assert x == :inner
+  end
+
+  test "refute evaluates a remote receiver before its arguments and reports their values" do
+    error =
+      assert_raise ExUnit.AssertionError, fn ->
+        refute step(:receiver, Enum).member?(step(:list, [1]), step(:element, 1))
+      end
+
+    assert error.args == [[1], 1]
+
+    for expected <- [:receiver, :list, :element] do
+      assert_received {:step, actual}
+      assert actual == expected
+    end
+
+    refute_received {:step, _}
+  end
+
   test "assert arguments are not kept for operators" do
     try do
       generated(assert !Value.truthy())
@@ -275,6 +297,35 @@ defmodule ExUnit.AssertionsTest do
           error.message
 
         "assert {^a, 1} = Value.tuple()" = Macro.to_string(error.expr)
+    end
+  end
+
+  test "assert match with pinned variable rebound on the right side" do
+    a = "ab"
+
+    "ab" =
+      assert ^a =
+               (
+                 a = "cd"
+                 "ab"
+               )
+
+    "cd" = a
+
+    try do
+      assert ^a =
+               (
+                 a = "ef"
+                 a
+               )
+
+      flunk("This should never be tested")
+    rescue
+      error in [ExUnit.AssertionError] ->
+        "match (=) failed\n" <> "The following variables were pinned:\n" <> "  a = \"cd\"" =
+          error.message
+
+        "ef" = error.right
     end
   end
 
@@ -937,6 +988,31 @@ defmodule ExUnit.AssertionsTest do
       1 = error.right
   end
 
+  test "assert operator does not leak bindings from left to right" do
+    x = 2
+
+    try do
+      assert (
+               x = 0
+               x + 1
+             ) >= x
+
+      flunk("This should never be tested")
+    rescue
+      error in [ExUnit.AssertionError] ->
+        1 = error.left
+        2 = error.right
+    end
+
+    x = 1
+
+    false =
+      refute (
+               x = 0
+               x
+             ) == x
+  end
+
   test "assert operator with expressions" do
     greater = 5
     true = assert 1 + 2 < greater
@@ -1140,4 +1216,9 @@ defmodule ExUnit.AssertionsTest do
   defp ok(val), do: {:ok, val}
   defp error(val), do: {:error, val}
   defp not_equal(left, right), do: left != right
+
+  defp step(tag, value) do
+    send(self(), {:step, tag})
+    value
+  end
 end

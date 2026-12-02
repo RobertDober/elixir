@@ -562,6 +562,84 @@ defmodule Mix.UmbrellaTest do
     end)
   end
 
+  test "tracks the same config files from the umbrella root and from children" do
+    in_fixture("umbrella_dep/deps/umbrella", fn ->
+      File.write!("apps/foo/mix.exs", """
+      defmodule Foo.MixProject do
+        use Mix.Project
+
+        def project do
+          [
+            app: :foo,
+            version: "0.1.0",
+            build_path: "../../_build",
+            config_path: "../../config/config.exs"
+          ]
+        end
+      end
+      """)
+
+      config_mtime = fn ->
+        "_build/dev/lib/foo/.mix/compile.elixir"
+        |> File.read!()
+        |> :erlang.binary_to_term()
+        |> elem(9)
+      end
+
+      Mix.Project.in_project(:umbrella, ".", fn _ -> Mix.Task.run("compile") end)
+      from_root = config_mtime.()
+
+      Mix.Task.clear()
+      Mix.Project.in_project(:foo, "apps/foo", fn _ -> Mix.Task.run("compile", ["--force"]) end)
+      assert config_mtime.() == from_root
+    end)
+  end
+
+  test "recompiles after Erlang path dependency changes" do
+    in_fixture("umbrella_dep/deps/umbrella/apps", fn ->
+      Mix.Project.in_project(:bar, "bar", fn _ ->
+        File.mkdir_p!("../foo/src")
+
+        File.write!(
+          "../foo/src/foo_erl.erl",
+          "-module(foo_erl).\n-export([val/0]).\nval() -> 1.\n"
+        )
+
+        File.write!("../foo/lib/foo.bar.ex", """
+        defmodule Foo.Bar do
+          def val, do: :foo_erl.val()
+        end
+        """)
+
+        # Use the Erlang module at compile time directly and through Foo.Bar
+        File.write!("lib/bar.ex", """
+        defmodule Bar do
+          @values {:foo_erl.val(), Foo.Bar.val()}
+          def values, do: @values
+        end
+        """)
+
+        Mix.Task.run("compile", ["--verbose"])
+        assert_received {:mix_shell, :info, ["Compiled lib/bar.ex"]}
+        assert apply(Bar, :values, []) == {1, 1}
+
+        File.write!(
+          "../foo/src/foo_erl.erl",
+          "-module(foo_erl).\n-export([val/0]).\nval() -> 22.\n"
+        )
+
+        ensure_touched("../foo/src/foo_erl.erl", "_build/dev/lib/bar/.mix/compile.elixir")
+
+        Mix.Task.clear()
+        assert Mix.Task.run("compile", ["--verbose"]) == {:ok, []}
+        assert_received {:mix_shell, :info, ["Compiled lib/bar.ex"]}
+        assert apply(Bar, :values, []) == {22, 22}
+      end)
+    end)
+  after
+    purge([:foo_erl, Foo.Bar, Bar])
+  end
+
   test "reverifies when path dependency is added" do
     in_fixture("umbrella_dep/deps/umbrella/apps", fn ->
       Mix.Project.in_project(:bar, "bar", [deps: []], fn _ ->
@@ -675,6 +753,102 @@ defmodule Mix.UmbrellaTest do
         assert Protocol.consolidated?(Bar)
       end)
     end)
+  end
+
+  test "reconsolidates umbrella and children compiled separately on shared _build" do
+    in_fixture("umbrella_dep/deps/umbrella", fn ->
+      File.write!("apps/foo/lib/foo.ex", """
+      defprotocol FooProtocol do
+        def foo(arg)
+      end
+      """)
+
+      File.write!("apps/bar/lib/bar.ex", """
+      defmodule BarStruct do
+        defstruct []
+      end
+      """)
+
+      consolidated_impls = fn consolidation_path ->
+        purge([FooProtocol])
+        binary = File.read!(Path.join(consolidation_path, "Elixir.FooProtocol.beam"))
+        {:module, protocol} = :code.load_binary(FooProtocol, ~c"consolidated", binary)
+        {:consolidated, impls} = protocol.__protocol__(:impls)
+        impls
+      end
+
+      # Emulates running each compilation in a separate OS process
+      reset = fn consolidation_path ->
+        Mix.Task.clear()
+        Mix.State.clear_cache()
+        purge([FooProtocol, Umbrella.MixProject, Foo.MixProject, Bar.MixProject])
+        Code.delete_path(Path.expand(consolidation_path))
+      end
+
+      compile_bar = fn ->
+        reset.("_build/dev/consolidated")
+
+        Mix.Project.in_project(:bar, "apps/bar", [build_path: "../../_build"], fn _ ->
+          Mix.Task.run("compile")
+        end)
+
+        reset.("_build/dev/lib/bar/consolidated")
+      end
+
+      Mix.Project.in_project(:umbrella, ".", fn _ ->
+        Mix.Task.run("compile")
+        assert consolidated_impls.("_build/dev/consolidated") == []
+      end)
+
+      # Add the implementation and compile it within the child,
+      # with an old mtime so the umbrella does not recompile it
+      File.write!("apps/bar/lib/impl.ex", """
+      defimpl FooProtocol, for: BarStruct do
+        def foo(_), do: :impl
+      end
+      """)
+
+      File.touch!("apps/bar/lib/impl.ex", {{2010, 1, 1}, {0, 0, 0}})
+      compile_bar.()
+
+      Mix.Project.in_project(:umbrella, ".", fn _ ->
+        Mix.Task.run("compile")
+        assert consolidated_impls.("_build/dev/consolidated") == [BarStruct]
+      end)
+
+      # Remove the implementation and compile it within the child
+      File.rm!("apps/bar/lib/impl.ex")
+      compile_bar.()
+
+      Mix.Project.in_project(:umbrella, ".", fn _ ->
+        Mix.Task.run("compile")
+        assert consolidated_impls.("_build/dev/consolidated") == []
+      end)
+
+      # Add the implementation back and consolidate within the child
+      File.write!("apps/bar/lib/impl.ex", """
+      defimpl FooProtocol, for: BarStruct do
+        def foo(_), do: :impl
+      end
+      """)
+
+      compile_bar.()
+      assert consolidated_impls.("_build/dev/lib/bar/consolidated") == [BarStruct]
+
+      # Remove the implementation and compile the child as a dependency of the umbrella
+      File.rm!("apps/bar/lib/impl.ex")
+
+      Mix.Project.in_project(:umbrella, ".", fn _ ->
+        Mix.Task.run("compile")
+        assert consolidated_impls.("_build/dev/consolidated") == []
+      end)
+
+      # The child has nothing to compile but it must still reconsolidate
+      compile_bar.()
+      assert consolidated_impls.("_build/dev/lib/bar/consolidated") == []
+    end)
+  after
+    purge([FooProtocol, FooProtocol.BarStruct, BarStruct])
   end
 
   test "reconsolidates using umbrella child information on shared _build" do

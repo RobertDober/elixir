@@ -988,8 +988,7 @@ defmodule Macro do
     end
   end
 
-  # TODO: Deprecate me on Elixir v1.22
-  @doc deprecated: "Use Macro.struct_info!/2 instead"
+  @deprecated "Use Macro.struct_info!/2 instead"
   def struct!(module, env) when is_atom(module) do
     pairs =
       for %{field: field, default: default} <- struct_info!(module, env), do: {field, default}
@@ -2163,6 +2162,11 @@ defmodule Macro do
   Atoms and numbers are always literals. Binaries, lists, tuples,
   maps, and structs are only literals if all of their terms are also literals.
 
+  Optionally, a `callback` may be given. It is invoked with every AST node
+  which is not a literal and, if it returns `true`, the node is considered
+  a literal. For example, it can be used to also accept variables, even
+  when nested inside other literals (since v1.21.0).
+
   ## Examples
 
       iex> Macro.quoted_literal?(quote(do: "foo"))
@@ -2179,28 +2183,42 @@ defmodule Macro do
       false
       iex> Macro.quoted_literal?(quote(do: {foo, var}))
       false
+      iex> Macro.quoted_literal?(quote(do: {foo, var}), &match?({name, _, ctx} when is_atom(name) and is_atom(ctx), &1))
+      true
 
   """
   @doc since: "1.7.0"
-  @spec quoted_literal?(t) :: boolean
-  def quoted_literal?(term)
+  @spec quoted_literal?(t, (t -> boolean)) :: boolean
+  def quoted_literal?(term, callback \\ fn _ -> false end)
 
-  def quoted_literal?({:__aliases__, _, args}),
-    do: quoted_literal?(args)
+  def quoted_literal?({:__aliases__, _, args} = term, callback),
+    do: quoted_literal?(args, callback) or callback.(term)
 
-  def quoted_literal?({:__block__, _, [wrapped]}),
-    do: quoted_literal?(wrapped)
+  def quoted_literal?({:__block__, _, [wrapped]}, callback),
+    do: quoted_literal?(wrapped, callback)
 
-  def quoted_literal?({:%, _, [left, right]}),
-    do: quoted_literal?(left) and quoted_literal?(right)
+  def quoted_literal?({:%, _, [left, right]} = term, callback),
+    do: (quoted_literal?(left, callback) and quoted_literal?(right, callback)) or callback.(term)
 
-  def quoted_literal?({:%{}, _, args}), do: quoted_literal?(args)
-  def quoted_literal?({:{}, _, args}), do: quoted_literal?(args)
-  def quoted_literal?({:__MODULE__, _, ctx}) when is_atom(ctx), do: true
-  def quoted_literal?({:<<>>, _, segments}), do: Enum.all?(segments, &quoted_bitstring_segment?/1)
-  def quoted_literal?({left, right}), do: quoted_literal?(left) and quoted_literal?(right)
-  def quoted_literal?(list) when is_list(list), do: :lists.all(&quoted_literal?/1, list)
-  def quoted_literal?(term), do: is_atom(term) or is_number(term) or is_binary(term)
+  def quoted_literal?({:%{}, _, args} = term, callback),
+    do: quoted_literal?(args, callback) or callback.(term)
+
+  def quoted_literal?({:{}, _, args} = term, callback),
+    do: quoted_literal?(args, callback) or callback.(term)
+
+  def quoted_literal?({:__MODULE__, _, ctx}, _callback) when is_atom(ctx), do: true
+
+  def quoted_literal?({:<<>>, _, segments} = term, callback),
+    do: Enum.all?(segments, &quoted_bitstring_segment?/1) or callback.(term)
+
+  def quoted_literal?({left, right} = term, callback),
+    do: (quoted_literal?(left, callback) and quoted_literal?(right, callback)) or callback.(term)
+
+  def quoted_literal?(list, callback) when is_list(list),
+    do: :lists.all(&quoted_literal?(&1, callback), list) or callback.(list)
+
+  def quoted_literal?(term, callback),
+    do: is_atom(term) or is_number(term) or is_binary(term) or callback.(term)
 
   defp quoted_bitstring_segment?(term) when is_integer(term) or is_binary(term), do: true
 
@@ -2911,19 +2929,22 @@ defmodule Macro do
     ]
   end
 
-  defp dbg_ast_to_debuggable({:if, meta, [condition_ast, clauses]} = ast, env) do
-    case Macro.Env.lookup_import(env, {:if, 2}) do
+  defp dbg_ast_to_debuggable({op, meta, [condition_ast, clauses]} = ast, env)
+       when op in [:if, :unless] do
+    case Macro.Env.lookup_import(env, {op, 2}) do
       [macro: Kernel] ->
         condition_result_var = unique_var(:condition_result, __MODULE__)
 
         [
           quote do
             unquote(condition_result_var) = unquote(condition_ast)
-            {:if_condition, unquote(escape(condition_ast)), unquote(condition_result_var)}
+
+            {:condition, unquote(op), unquote(escape(condition_ast)),
+             unquote(condition_result_var)}
           end,
           quote do
-            result = unquote({:if, meta, [condition_result_var, clauses]})
-            {:if_result, unquote(escape(ast)), result}
+            result = unquote({op, meta, [condition_result_var, clauses]})
+            {:conditional, unquote(op), unquote(escape(ast)), result}
           end
         ]
 
@@ -3112,9 +3133,9 @@ defmodule Macro do
     {formatted, value}
   end
 
-  defp dbg_format_ast_to_debug({:if_condition, condition_ast, condition_result}, options) do
+  defp dbg_format_ast_to_debug({:condition, op, condition_ast, condition_result}, options) do
     formatted = [
-      dbg_maybe_underline("If condition", options),
+      dbg_maybe_underline("#{dbg_op_name(op)} condition", options),
       ":\n",
       dbg_format_ast_with_value(condition_ast, condition_result, options)
     ]
@@ -3122,9 +3143,9 @@ defmodule Macro do
     {formatted, condition_result}
   end
 
-  defp dbg_format_ast_to_debug({:if_result, ast, result}, options) do
+  defp dbg_format_ast_to_debug({:conditional, op, ast, result}, options) do
     formatted = [
-      dbg_maybe_underline("If expression", options),
+      dbg_maybe_underline("#{dbg_op_name(op)} expression", options),
       ":\n",
       dbg_format_ast_with_value(ast, result, options)
     ]
@@ -3179,6 +3200,9 @@ defmodule Macro do
     [stacktrace_entry] = Macro.Env.stacktrace(env)
     "[" <> Exception.format_stacktrace_entry(stacktrace_entry) <> "]"
   end
+
+  defp dbg_op_name(:if), do: "If"
+  defp dbg_op_name(:unless), do: "Unless"
 
   defp dbg_maybe_underline(string, options) do
     if options[:syntax_colors] != [] do

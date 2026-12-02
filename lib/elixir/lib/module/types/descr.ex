@@ -44,7 +44,7 @@ defmodule Module.Types.Descr do
                         [:fun, :atom, :tuple, :map, :list]
                     )
 
-  # Remark: those are explicit BDD constructors. The functional constructors are `bdd_new/1` and `bdd_new/3`.
+  # Remark: those are explicit BDD constructors. The functional constructor is `bdd_leaf_new/2`.
   @fun_top {:negation, %{}}
   @atom_top {:negation, :sets.new(version: 2)}
   @map_top {:erlang.phash2([:open | @fields_new]), :open, @fields_new}
@@ -549,7 +549,6 @@ defmodule Module.Types.Descr do
     end
   end
 
-  defp empty_key?(key, value), do: empty_key?(key, value, %{})
   defp empty_key?(:fun, value, seen), do: fun_empty?(value, seen)
   defp empty_key?(:map, value, seen), do: map_empty?(value, seen)
   defp empty_key?(:list, value, seen), do: list_empty?(value, seen)
@@ -862,7 +861,7 @@ defmodule Module.Types.Descr do
           cond do
             # Computing term_type?(bare_difference(dynamic, static)) can be
             # expensive, so we check for term type before hand and check
-            # for :term exclusively in dynamic_to_quoted/2.
+            # for :term exclusively in dynamic_to_quoted/3.
             term_type?(dynamic) ->
               {:term, static, []}
 
@@ -1084,7 +1083,8 @@ defmodule Module.Types.Descr do
   @doc """
   Check if two types are disjoint.
 
-  This reimplements intersection/2 but aborts as it finds a disjoint part.
+  This reimplements bare_intersection/2 but aborts as soon as it finds
+  a non-empty part.
   """
   def disjoint?(:term, other), do: empty?(other)
   def disjoint?(other, :term), do: empty?(other)
@@ -1104,7 +1104,7 @@ defmodule Module.Types.Descr do
 
   If `input_type` has a static part (i.e., values that are known to appear and
   need to be handled), then to be compatible it should be a subtype of the
-  the dynamic part of `expected_type` (that is, the largest allowed type at
+  dynamic part of `expected_type` (that is, the largest allowed type at
   runtime).
 
   If `input_type` is a dynamic type, then we check that the two can intersect
@@ -1163,7 +1163,7 @@ defmodule Module.Types.Descr do
   end
 
   @doc """
-  Optimized version of `not empty?(term(), type)`.
+  Optimized version of `subtype?(term(), lower_bound(type))`.
   """
   def term_type?(:term), do: true
   def term_type?(descr), do: subtype_static?(unfolded_term(), lower_bound(descr))
@@ -1214,10 +1214,12 @@ defmodule Module.Types.Descr do
   def bitstring_no_binary_type?(%{dynamic: :term}), do: true
 
   def bitstring_no_binary_type?(%{dynamic: %{bitmap: bitmap}})
-      when (bitmap &&& @bit_bitstring_no_binary) != 0, do: true
+      when (bitmap &&& @bit_bitstring_no_binary) != 0,
+      do: true
 
   def bitstring_no_binary_type?(%{bitmap: bitmap})
-      when (bitmap &&& @bit_bitstring_no_binary) != 0, do: true
+      when (bitmap &&& @bit_bitstring_no_binary) != 0,
+      do: true
 
   def bitstring_no_binary_type?({_, _, _} = node),
     do: bitstring_no_binary_type?(unfold(node))
@@ -1271,8 +1273,9 @@ defmodule Module.Types.Descr do
   @doc """
   Compute the booleaness of an element.
 
-  It is either `:none`, `:maybe_true` (therefore never false),
-  `:maybe_false` (therefore never true), or `:maybe_both`.
+  It is either `:none`, `:maybe_both`, `{true, :always}`, `{false, :always}`,
+  `{true, :maybe}` (therefore never false), or `{false, :maybe}` (therefore
+  never true).
 
   This is an optimization against checking if a term is
   not disjoint on either true or false.
@@ -1467,25 +1470,18 @@ defmodule Module.Types.Descr do
 
   ## Functions
 
-  # Function types are represented using Binary Decision Diagrams (BDDs) for efficient
-  # handling of unions, intersections, and negations.
-  #
-  # Currently, they only represent weak types. It is yet to be decided how all of the
-  # types will be encoded in the descr.
+  # Function types are represented as `{:union, arities}` or `{:negation, arities}`,
+  # where `arities` maps each arity to a Binary Decision Diagram (BDD) of arrows.
+  # `{:negation, %{}}` is the top function type.
 
   ### Key concepts:
-
-  # * BDD structure: A tree with function nodes and :bdd_top/:bdd_bot leaves.
-  #   Paths to :bdd_top represent valid function types. Nodes are positive when
-  #   following a left branch (e.g. (int, float -> bool) and negative otherwise.
 
   # * Function variance:
   #   - Contravariance in arguments: If s <: t, then (t → r) <: (s → r)
   #   - Covariance in returns: If s <: t, then (u → s) <: (u → t)
 
   # * Representation:
-  #   - fun(): Top function type (leaf 1)
-  #   - Function literals: {[t1, ..., tn], t} where [t1, ..., tn] are argument types and t is return type
+  #   - Function literals: bdd_leaf(args, return) where args are the argument types
   #   - Normalized form for function applications: {domain, arrows} is produced by `fun_normalize/2`
 
   # * Examples:
@@ -1539,7 +1535,9 @@ defmodule Module.Types.Descr do
 
   Returns `{:ok, result}` if the application is valid
   or one `{:badarg, to_succeed_domain, empty?}`, `:badfun`,
-  or `{:badarity, arities}`.
+  or `{:badarity, :positive | :negative, arities}`. A `:positive`
+  badarity lists the supported arities, while a `:negative` one
+  means the function supports every arity except the given ones.
 
   Note the domain returned by `:badarg` is not the strong
   domain, but the domain that must be satisfied for the
@@ -1553,7 +1551,7 @@ defmodule Module.Types.Descr do
 
   ## Function application formula for dynamic types
 
-      τ◦τ′ = (lower_bound(τ) ◦ upper_bound(τ′)) or (dynamic(upper_bound(τ) ◦ upper_bound(τ′)))
+      τ◦τ′ = (lower_bound(τ) ◦ lower_bound(τ′)) or (dynamic(upper_bound(τ) ◦ upper_bound(τ′)))
 
   Where:
 
@@ -1561,30 +1559,37 @@ defmodule Module.Types.Descr do
   - τ′ are the arguments
   - ◦ is function application
 
+  Using the lower bound of the arguments in the static part preserves the
+  gradual guarantee: a less precise argument leads to a less precise result.
+  If `static?` is true, the upper bound of the arguments is used instead,
+  which returns more static information at the cost of the gradual guarantee:
+
+      τ◦τ′ = (lower_bound(τ) ◦ upper_bound(τ′)) or (dynamic(upper_bound(τ) ◦ upper_bound(τ′)))
+
   For more details, see Section 13.2 of
   https://gldubc.github.io/assets/duboc-phd-thesis-typing-elixir.pdf
 
   ## Examples
 
-      iex> fun_apply(fun([integer()], atom()), [integer()])
+      iex> fun_apply(fun([integer()], atom()), [integer()], false)
       {:ok, atom()}
 
-      iex> fun_apply(fun([integer()], atom()), [float()])
+      iex> fun_apply(fun([integer()], atom()), [float()], false)
       {:badarg, [integer()], false}
 
-      iex> fun_apply(dynamic(fun([integer()], atom())), [integer()])
+      iex> fun_apply(dynamic(fun([integer()], atom())), [integer()], false)
       {:ok, dynamic(atom())}
   """
-  def fun_apply(:term, _arguments), do: :badfun
+  def fun_apply(:term, _arguments, _static?), do: :badfun
 
-  def fun_apply({_, _, _} = node, arguments),
-    do: fun_apply(unfold(node), arguments)
+  def fun_apply({_, _, _} = node, arguments, static?),
+    do: fun_apply(unfold(node), arguments, static?)
 
-  def fun_apply(fun, arguments) do
+  def fun_apply(fun, arguments, static?) do
     case :maps.take(:dynamic, fun) do
       :error ->
         if fun_only?(fun) do
-          fun_apply_with_strategy(fun, nil, arguments)
+          fun_apply_with_strategy(fun, nil, arguments, static?)
         else
           :badfun
         end
@@ -1592,10 +1597,14 @@ defmodule Module.Types.Descr do
       {fun_dynamic, fun_static} ->
         cond do
           fun_static == %{} and dynamic_fun_top?(fun_dynamic) ->
-            {:ok, dynamic()}
+            # Reject empty arguments as fun_apply_with_strategy/4 does, since
+            # the shortcut does not apply to equivalent types written differently
+            if :lists.any(&empty?/1, arguments),
+              do: {:badarg, arguments, true},
+              else: {:ok, dynamic()}
 
           fun_only?(fun_static) ->
-            fun_apply_with_strategy(fun_static, fun_dynamic, arguments)
+            fun_apply_with_strategy(fun_static, fun_dynamic, arguments, static?)
 
           true ->
             :badfun
@@ -1639,7 +1648,8 @@ defmodule Module.Types.Descr do
       result =
         if empty?(argument),
           do: none(),
-          else: fun_apply_result([argument], static_arrows, dynamic_arrows, fun_dynamic == nil)
+          else:
+            fun_apply_result([argument], static_arrows, dynamic_arrows, fun_dynamic == nil, false)
 
       {:ok, result, status}
     end
@@ -1653,17 +1663,24 @@ defmodule Module.Types.Descr do
   # Gradual function application algorithm.
   #
   # 1. Domain check against the extended gradual domain (see fun_normalize_both/3):
-  #    - If the argument is a subtype of the domain, proceed to application.
+  #    - If the upper bound of the argument is a subtype of the upper bound
+  #      of the domain, proceed to application. The upper bound of the domain
+  #      is the domain of the static arrows (or term() if there are none),
+  #      so every materialization of the argument is accepted by them.
+  #      Only checking upper bounds makes the application monotone in the
+  #      precision of the argument: integer() and dynamic(integer()) take
+  #      the same path.
   #    - Otherwise, in gradual mode, check compatibility (see below). If
-  #      compatible, the application may succeed at runtime but we have no
-  #      static information about the result, so we return dynamic().
+  #      compatible, the application may succeed at runtime. We apply the
+  #      static arrows to the lower bound of the arguments and union it
+  #      with dynamic(), or return only dynamic() if static? is given.
   #    - Otherwise, error.
   # 2. Compute the application result in three cases:
   #    - Fully static: apply static arrows to the arguments directly.
   #    - Purely dynamic function (no static arrows): wrap the result of
   #      applying dynamic arrows to upper-bounded arguments in dynamic().
   #    - Mixed: union the static result with the dynamic-wrapped dynamic result.
-  defp fun_apply_with_strategy(fun_static, fun_dynamic, arguments) do
+  defp fun_apply_with_strategy(fun_static, fun_dynamic, arguments, static?) do
     if :lists.any(&empty?/1, arguments) do
       {:badarg, arguments, true}
     else
@@ -1672,9 +1689,11 @@ defmodule Module.Types.Descr do
       with {:ok, domain, static_arrows, dynamic_arrows} <-
              fun_normalize_both(fun_static, fun_dynamic, arity) do
         args_domain = args_to_domain(arguments)
-        static? = fun_dynamic == nil and :lists.all(fn arg -> not gradual?(arg) end, arguments)
 
-        if not subtype?(args_domain, domain) do
+        all_static? =
+          fun_dynamic == nil and :lists.all(fn arg -> not gradual?(arg) end, arguments)
+
+        if not subtype?(upper_bound(args_domain), upper_bound(domain)) do
           # The domain here is the extended gradual domain computed by
           # fun_normalize_both/3. If the argument does not satisfy it, we
           # check compatibility before rejecting.
@@ -1687,19 +1706,35 @@ defmodule Module.Types.Descr do
           # useless. So when the static part is empty, we instead check
           # that the upper bound overlaps with the domain. When the static
           # part is non-empty, we check it is a subtype of the domain.
-          if static? or not compatible?(args_domain, domain),
-            do: {:badarg, domain_to_flat_args(domain, arity), false},
-            else: {:ok, dynamic()}
+          cond do
+            all_static? or not compatible?(args_domain, domain) ->
+              {:badarg, domain_to_flat_args(domain, arity), false}
+
+            static? ->
+              {:ok, dynamic()}
+
+            true ->
+              # Compatibility ensures a non-empty lower bound of the arguments
+              # is within the domain of the static arrows, so we can apply them,
+              # as in the formula. Returning only dynamic() would make a more
+              # precise function return a less precise result.
+              lower_arguments = :lists.map(&lower_bound/1, arguments)
+
+              if static_arrows == [] or :lists.any(&empty?/1, lower_arguments),
+                do: {:ok, dynamic()},
+                else:
+                  {:ok, bare_union(fun_apply_static(lower_arguments, static_arrows), dynamic())}
+          end
         else
-          {:ok, fun_apply_result(arguments, static_arrows, dynamic_arrows, static?)}
+          {:ok, fun_apply_result(arguments, static_arrows, dynamic_arrows, all_static?, static?)}
         end
       end
     end
   end
 
-  defp fun_apply_result(arguments, static_arrows, dynamic_arrows, static?) do
+  defp fun_apply_result(arguments, static_arrows, dynamic_arrows, all_static?, static?) do
     cond do
-      static? ->
+      all_static? ->
         fun_apply_static(arguments, static_arrows)
 
       static_arrows == [] ->
@@ -1720,16 +1755,23 @@ defmodule Module.Types.Descr do
         # come from these alone.
         # dynamic_arrows (upper materialization) include dynamically uncertain
         # arrows, so their result is wrapped in dynamic().
-        # We use upper_bound on the arguments for both branches. This is sound
-        # because the dynamic branch wraps its result in dynamic().
-        # It is more strict and informative than using lower_bound in the static part,
-        # as it amounts to assuming the worst case of using the statically present arrows.
-        arguments = :lists.map(&upper_bound/1, arguments)
+        # The dynamic branch uses the upper bound of the arguments. The static
+        # branch uses the lower bound, which keeps the application monotone in
+        # the precision of the arguments, unless static? is given, which uses
+        # the upper bound and assumes the worst case of the static arrows.
+        upper_arguments = :lists.map(&upper_bound/1, arguments)
 
-        bare_union(
-          fun_apply_static(arguments, static_arrows),
-          dynamic(fun_apply_static(arguments, dynamic_arrows))
-        )
+        static_arguments =
+          if static?, do: upper_arguments, else: :lists.map(&lower_bound/1, arguments)
+
+        # A purely dynamic argument has none() as lower bound, so the static
+        # branch is none() (fun_apply_static/2 would return term() for it).
+        static_result =
+          if :lists.any(&empty?/1, static_arguments),
+            do: none(),
+            else: fun_apply_static(static_arguments, static_arrows)
+
+        bare_union(static_result, dynamic(fun_apply_static(upper_arguments, dynamic_arrows)))
     end
   end
 
@@ -1755,6 +1797,12 @@ defmodule Module.Types.Descr do
   #   contribute. The domain becomes dom(upper_bound) or dynamic(),
   #   reflecting that the lower bound has no function type at this arity.
   #   The application proceeds as purely dynamic (static_arrows = []).
+  #
+  # A static function in negation form holds every function of the arities
+  # it does not mention, so it can never be safely applied to a given arity.
+  defp fun_normalize_both(%{fun: {:negation, _}} = fun_static, _fun_dynamic, _arity),
+    do: {:badarity, :negative, fun_negation_arities(fun_static)}
+
   defp fun_normalize_both(fun_static, fun_dynamic, arity) do
     case fun_normalize(fun_static, arity) do
       {:ok, static_domain, static_arrows} ->
@@ -1777,7 +1825,7 @@ defmodule Module.Types.Descr do
             end
 
           other ->
-            {:badarity, [arity | other]}
+            {:badarity, :positive, [arity | other]}
         end
 
       :badfun when fun_dynamic == nil ->
@@ -1826,13 +1874,14 @@ defmodule Module.Types.Descr do
 
   # Transforms a binary decision diagram (BDD) into the canonical `domain-arrows` pair:
   #
-  # 1. **domain**: The union of all domains from positive functions in the BDD
+  # 1. **domain**: The intersection, across all lines, of the union of the domains
+  #    of the positive functions in each line
   # 2. **arrows**: List of lists, where each inner list contains an intersection of function arrows
   #
   # ## Return Values
   #
   # - `{:ok, domain, arrows}` for valid function BDDs
-  # - `{:badarity, supported_arities}` if the given arity is not supported
+  # - `{:badarity, :positive | :negative, arities}` if the given arity is not supported
   # - `:badfun` if the BDD represents an empty function type
   #
   # ## Internal Use
@@ -1843,8 +1892,13 @@ defmodule Module.Types.Descr do
 
   # In that case, we transform the {:negation, _} into a single union
   # where we add the previous negatives into the specified arity.
+  # A negation is never empty, so if there is nothing at the given
+  # arity, it is an arity mismatch.
   defp fun_normalize(%{fun: {:negation, _}} = neg_fun, arity) do
-    fun_normalize(bare_intersection(fun(arity), neg_fun), arity)
+    case fun_normalize(bare_intersection(fun(arity), neg_fun), arity) do
+      :badfun -> {:badarity, :negative, fun_negation_arities(neg_fun)}
+      other -> other
+    end
   end
 
   defp fun_normalize(%{fun: {:union, bdds}}, arity) do
@@ -1866,7 +1920,7 @@ defmodule Module.Types.Descr do
           # function is empty.
           case bdds_non_empty_arities(rest) do
             [] -> :badfun
-            other -> {:badarity, other}
+            other -> {:badarity, :positive, other}
           end
         else
           {:ok, domain, arrows}
@@ -1875,12 +1929,25 @@ defmodule Module.Types.Descr do
       :error ->
         case bdds_non_empty_arities(bdds) do
           [] -> :badfun
-          other -> {:badarity, other}
+          other -> {:badarity, :positive, other}
         end
     end
   end
 
   defp fun_normalize(%{}, _arity), do: :badfun
+
+  # Returns the arities without any function in the given negation form.
+  defp fun_negation_arities(%{fun: {:negation, bdds}} = neg_fun) do
+    arities =
+      :lists.filtermap(
+        fn {arity, _bdd} ->
+          if empty?(bare_intersection(fun(arity), neg_fun)), do: {true, arity}, else: false
+        end,
+        :maps.to_list(bdds)
+      )
+
+    :lists.sort(arities)
+  end
 
   # Applies a static function type to arguments by reducing over the
   # function's DNF clauses. Each clause is an intersection of arrows,
@@ -1890,11 +1957,9 @@ defmodule Module.Types.Descr do
   # application operator. When the arguments escape the domain, the
   # result is term() (see aux_apply/4).
   defp fun_apply_static(arguments, arrows) do
-    type_args = args_to_domain(arguments)
-
     :lists.foldl(
       fn intersection_of_arrows, acc ->
-        aux_apply(acc, type_args, term(), intersection_of_arrows)
+        aux_apply(acc, [arguments], term(), intersection_of_arrows)
       end,
       none(),
       arrows
@@ -1926,14 +1991,15 @@ defmodule Module.Types.Descr do
   # ## Parameters
 
   # - result: The accumulated result type so far
-  # - input: The input type being applied to the function
+  # - products: The input being applied to the function, as a list of disjoint
+  #   products, each product being a list of non-empty static arguments.
   # - rets_reached: The intersection of return types reached so far
   # - arrow_intersections: The list of function arrows to process
   #
   # Domain escape: if the input is not covered by the union of all the
   # arrow domains in the clause, the result is term(). This is because
   # rets_reached starts at term() and is only refined (intersected) when
-  # an arrow's domain covers the input, which is check by dom_subtract.
+  # an arrow's domain covers the input, which is checked by args_difference.
   # Along a path where no arrow covers the input, rets_reached stays
   # term() and gets unioned into the result at the base case. Since
   # term() is maximal, the overall result for that clause is term().
@@ -1941,42 +2007,87 @@ defmodule Module.Types.Descr do
   # For more details, see Definitions 2.20 or 6.11 in https://vlanvin.fr/papers/thesis.pdf
   # For the escape case, see Section 13.2 of
   # https://gldubc.github.io/assets/duboc-phd-thesis-typing-elixir.pdf
-  defp aux_apply(result, _input, rets_reached, []) do
+  defp aux_apply(result, _products, rets_reached, []) do
     if subtype?(rets_reached, result), do: result, else: bare_union(result, rets_reached)
   end
 
-  defp aux_apply(result, input, returns_reached, [bdd_leaf(args, ret) | arrow_intersections]) do
+  defp aux_apply(result, products, returns_reached, [bdd_leaf(args, ret) | arrow_intersections]) do
     # Calculate the part of the input not covered by this arrow's domain
-    dom_subtract = bare_difference(input, args_to_domain(args))
+    case args_difference(products, args, [], true) do
+      # If the input is disjoint from this arrow's domain, the arrow does not apply.
+      # Refining the return type would only compute a subset of the result obtained
+      # by skipping the arrow (as the input stays the same), so we skip it. Without
+      # this check, each disjoint arrow doubles the number of paths explored.
+      :disjoint ->
+        aux_apply(result, products, returns_reached, arrow_intersections)
 
-    # Refine the return type by intersecting with this arrow's return type
-    ret_refine = bare_intersection(returns_reached, ret)
+      # The input is fully covered by the arrow's domain, so we only refine the return.
+      [] ->
+        ret_refine = bare_intersection(returns_reached, ret)
+        aux_apply(result, products, ret_refine, arrow_intersections)
 
-    # Phase 1: Domain partitioning
-    # If the input is not fully covered by the arrow's domain, then the result type should be
-    # _augmented_ with the outputs obtained by applying the remaining arrows to the non-covered
-    # parts of the domain.
-    #
-    # e.g. (integer()->atom()) and (float()->pid()) when applied to number() should unite
-    # both atoms and pids in the result.
-    result =
-      if empty?(dom_subtract),
-        do: result,
-        else: aux_apply(result, dom_subtract, returns_reached, arrow_intersections)
+      uncovered ->
+        # Phase 1: Domain partitioning
+        # If the input is not fully covered by the arrow's domain, then the result type should be
+        # _augmented_ with the outputs obtained by applying the remaining arrows to the non-covered
+        # parts of the domain.
+        #
+        # e.g. (integer()->atom()) and (float()->pid()) when applied to number() should unite
+        # both atoms and pids in the result.
+        result = aux_apply(result, uncovered, returns_reached, arrow_intersections)
 
-    # 2. Return type refinement
-    # The result type is also refined (intersected) in the sense that, if several arrows match
-    # the same part of the input, then the result type is an intersection of the return types of
-    # those arrows.
+        # 2. Return type refinement
+        # The result type is also refined (intersected) in the sense that, if several arrows match
+        # the same part of the input, then the result type is an intersection of the return types of
+        # those arrows.
 
-    # e.g. (integer()->atom()) and (integer()->pid()) when applied to integer()
-    # should result in (atom() ∩ pid()), which is none().
-    aux_apply(result, input, ret_refine, arrow_intersections)
+        # e.g. (integer()->atom()) and (integer()->pid()) when applied to integer()
+        # should result in (atom() ∩ pid()), which is none().
+        ret_refine = bare_intersection(returns_reached, ret)
+
+        # All results from this branch are subsets of ret_refine,
+        # so there is nothing to add if it is already in the result.
+        if subtype?(ret_refine, result),
+          do: result,
+          else: aux_apply(result, products, ret_refine, arrow_intersections)
+    end
   end
 
-  # Takes all the paths from the root to the leaves finishing with a 1,
-  # and compile into tuples of positive and negative nodes. Positive nodes are
-  # those followed by a left path, negative nodes are those followed by a right path.
+  # Returns :disjoint if all products are disjoint from the arguments,
+  # otherwise the list of disjoint products not covered by them.
+  defp args_difference([product | products], args, acc, disjoint?) do
+    # Same as tuples, we compute all meets upfront, as they tell us
+    # if the product is disjoint before computing any difference.
+    case tuple_elements_meets(product, args, [], %{}) do
+      :disjoint ->
+        args_difference(products, args, [product | acc], disjoint?)
+
+      meets ->
+        acc = product_difference(product, args, meets, [], acc)
+        args_difference(products, args, acc, false)
+    end
+  end
+
+  defp args_difference([], _args, _acc, true), do: :disjoint
+  defp args_difference([], _args, acc, false), do: acc
+
+  # Computes (a1, ..., an) \ (d1, ..., dn) as the disjoint union of products
+  # (a1 ∩ d1, ..., ai-1 ∩ di-1, ai \ di, ai+1, ..., an), skipping empty ones.
+  defp product_difference([type | types], [arg | args], [meet | meets], acc_meet, acc) do
+    diff = bare_difference(type, arg)
+
+    if empty?(diff) do
+      product_difference(types, args, meets, [type | acc_meet], acc)
+    else
+      acc = [:lists.reverse(acc_meet, [diff | types]) | acc]
+      product_difference(types, args, meets, [meet | acc_meet], acc)
+    end
+  end
+
+  defp product_difference([], [], [], _acc_meet, acc), do: acc
+
+  # Converts a function BDD into DNF lines of positive and negative arrows,
+  # removing the empty lines.
   defp fun_bdd_to_dnf(bdd),
     do: :lists.filter(fn {pos, neg} -> not fun_line_empty?(pos, neg) end, bdd_to_dnf(bdd))
 
@@ -2067,10 +2178,10 @@ defmodule Module.Types.Descr do
     # input to the positive intersection yields a subtype of the return
     case disjoint_non_empty_domains?(arguments, positives, seen) do
       :disjoint_non_empty ->
-        apply_disjoint(arguments, positives) |> subtype?(return)
+        apply_disjoint(arguments, positives) |> subtype_seen?(return, seen)
 
       :non_empty ->
-        fun_apply_static(arguments, [positives]) |> subtype?(return)
+        fun_apply_static(arguments, [positives]) |> subtype_seen?(return, seen)
 
       _ ->
         # Initialize memoization cache for the recursive phi computation
@@ -2172,8 +2283,6 @@ defmodule Module.Types.Descr do
       all_disjoint_arguments?(rest)
   end
 
-  # For all integers keys in fun_repr1, fun_repr2, call fun_bdd_union on the values that are in
-  # both, else return the single value.
   defp fun_union({tag1, repr1}, {tag2, repr2}) do
     case {tag1, tag2} do
       {:union, :union} -> {:union, fun_repr_union(repr1, repr2)}
@@ -2183,8 +2292,6 @@ defmodule Module.Types.Descr do
     end
   end
 
-  # For all integer keys that are both in fun_repr1 and fun_repr2, call fun_bdd_intersection
-  # on the values that are in both, else discard.
   defp fun_intersection({tag1, repr1}, {tag2, repr2}) do
     {tag, repr} =
       case {tag1, tag2} do
@@ -2388,8 +2495,16 @@ defmodule Module.Types.Descr do
     [[bdd_leaf_new(args, ret)]]
   end
 
-  defp fun_bdd_to_pos_dnf(_arity, bdd) do
-    :lists.map(fn {pos, _negs} -> pos end, fun_bdd_to_dnf(bdd))
+  # A line without positive arrows holds the functions of its arity that are
+  # not in its negative arrows, so it is applied as the top arrow of its arity.
+  defp fun_bdd_to_pos_dnf(arity, bdd) do
+    :lists.map(
+      fn
+        {[], _negs} -> [bdd_leaf_new(:lists.duplicate(arity, none()), term())]
+        {pos, _negs} -> pos
+      end,
+      fun_bdd_to_dnf(bdd)
+    )
     |> fun_eliminate_unions([])
   end
 
@@ -2638,8 +2753,6 @@ defmodule Module.Types.Descr do
             end
 
           if empty?(dynamic_value) do
-            # list_bdd_to_pos_dnf guarantees the lists actually exists,
-            # so we can match on none() rather than empty.
             case empty_list? do
               false -> :badproperlist
               true -> {empty_list?, nil}
@@ -2706,25 +2819,13 @@ defmodule Module.Types.Descr do
   defp list_difference(bdd1, bdd2), do: bdd_difference(bdd1, bdd2)
 
   defp list_empty?(@non_empty_list_top, _seen), do: false
+  defp list_empty?(bdd, seen), do: bdd_empty?(:list, bdd, seen)
 
-  defp list_empty?(bdd, seen) do
-    key = empty_bdd_seen_key(:list, bdd)
+  defp list_line_intersection({list1, last1}, bdd_leaf(list2, last2), seen) do
+    list = bare_intersection(list1, list2)
+    last = bare_intersection(last1, last2)
 
-    if :erlang.is_map_key(key, seen) do
-      true
-    else
-      seen = Map.put(seen, key, true)
-
-      :lists.all(
-        fn {pos, negs} ->
-          case non_empty_list_literals_intersection(pos, seen) do
-            :empty -> true
-            {list, last} -> list_line_empty?(list, last, negs, seen)
-          end
-        end,
-        bdd_to_dnf(bdd)
-      )
-    end
+    if empty_seen?(list, seen) or empty_seen?(last, seen), do: :empty, else: {list, last}
   end
 
   defp list_line_empty?(list_type, last_type, negs, seen) do
@@ -3086,14 +3187,14 @@ defmodule Module.Types.Descr do
 
   ## Map
   #
-  # Maps are represented as BDDs, that is, a tree of pairs `{tag_or_domain, fields}`
-  # where `tag_or_domain` is either :closed or :open, or a map from domain keys
-  # (@domain_key_types) to types, and `fields` is a map of atom keys (:foo, :bar, ...)
-  # to types.
+  # Maps are represented as BDDs whose literals are `bdd_leaf(tag_or_domains, fields)`,
+  # where `tag_or_domains` is either :closed or :open, or an orddict from domain keys
+  # (@domain_key_types) to types, and `fields` is an orddict of atom keys (:foo, :bar, ...)
+  # to `{type, optional?}` pairs.
   #
   # For instance, the type `%{atom() => integer()}` is the type of maps where atom keys
   # map to integers, without any non-atom keys. It is represented using the map literal
-  # `{%{atom: integer()}, %{}}`, with no defined keys. Domain values are implicitly optional.
+  # `bdd_leaf([atom: integer()], [])`, with no defined keys. Domain values are implicitly optional.
   #
   # The type `%{..., atom() => integer()}` represents maps with atom keys bound to integers,
   # and other keys bound to any type. It will be represented using a map domain that maps
@@ -3268,7 +3369,7 @@ defmodule Module.Types.Descr do
 
   defp map_new(tag, fields), do: bdd_leaf_new(tag, fields)
 
-  defp map_leaf_empty?(bdd_leaf(tag, fields)), do: init_map_line_empty?(tag, fields, [])
+  defp map_leaf_empty?(bdd_leaf(tag, fields)), do: map_line_empty?(tag, fields, [])
 
   defp map_only?(descr), do: empty?(Map.delete(descr, :map))
 
@@ -3328,9 +3429,6 @@ defmodule Module.Types.Descr do
          intersection_fun,
          seen
        ) do
-    # For a closed map with domains intersected with an open map with domains:
-    # 1. The result is closed (more restrictive)
-    # 2. We need to check each domain in the open map against the closed map
     default1 = map_key_tag_to_field(tag_or_domains1)
     default2 = map_key_tag_to_field(tag_or_domains2)
 
@@ -3338,7 +3436,7 @@ defmodule Module.Types.Descr do
     tag_or_domains = map_domain_intersection(tag_or_domains1, tag_or_domains2, seen)
 
     # Go over all fields in map1 and map2 with default atom types atom1 and atom2
-    # 1. If key is in both maps, compute non empty intersection (:error if it is none)
+    # 1. If key is in both maps, compute non empty intersection (throws if it is empty)
     # 2. If key is only in map1, compute non empty intersection with atom2
     # 3. If key is only in map2, compute non empty intersection with atom1
     # We do that by computing intersection on all key labels in both map1 and map2,
@@ -3500,63 +3598,15 @@ defmodule Module.Types.Descr do
   defp map_bdd_to_dnf_remove_empty(bdd) do
     :lists.foldl(
       fn {tag, fields, negs} = line, acc ->
-        if init_map_line_empty?(tag, fields, negs), do: acc, else: [line | acc]
+        if map_line_empty?(tag, fields, negs), do: acc, else: [line | acc]
       end,
       [],
-      map_bdd_to_dnf([], {:open, []}, [], bdd, %{})
+      bdd_lines_to_dnf(:map, [], {:open, []}, [], bdd, %{})
     )
   end
 
   defp map_bdd_to_dnf_with_empty(bdd) do
-    map_bdd_to_dnf([], {:open, []}, [], bdd, %{}) |> Enum.reverse()
-  end
-
-  # Converts a map BDD to DNF lines with the intersection of their positive
-  # literals. We intersect the positive literals as we traverse the BDD, so
-  # we can discard whole subtrees as soon as their positives are disjoint.
-  defp map_bdd_to_dnf(acc, _pos, _negs, :bdd_bot, _seen), do: acc
-  defp map_bdd_to_dnf(acc, {tag, fields}, negs, :bdd_top, _seen), do: [{tag, fields, negs} | acc]
-
-  defp map_bdd_to_dnf(acc, pos, negs, bdd_leaf(_, _) = lit, seen) do
-    case map_line_intersection(pos, lit, seen) do
-      :empty -> acc
-      {tag, fields} -> [{tag, fields, negs} | acc]
-    end
-  end
-
-  defp map_bdd_to_dnf(acc, pos, negs, {_, lit, c, u, d}, seen) do
-    acc = map_bdd_to_dnf(acc, pos, negs, u, seen)
-
-    acc =
-      case map_line_intersection(pos, lit, seen) do
-        :empty -> acc
-        pos -> map_bdd_to_dnf(acc, pos, negs, c, seen)
-      end
-
-    map_bdd_to_dnf(acc, pos, [lit | negs], d, seen)
-  end
-
-  # Same as map_bdd_to_dnf/5 but checks if all lines are empty,
-  # stopping as soon as it finds a non-empty one.
-  defp map_bdd_empty?(_pos, _negs, :bdd_bot, _seen), do: true
-
-  defp map_bdd_empty?({tag, fields}, negs, :bdd_top, seen),
-    do: init_map_line_empty?(tag, fields, negs, seen)
-
-  defp map_bdd_empty?(pos, negs, bdd_leaf(_, _) = lit, seen) do
-    case map_line_intersection(pos, lit, seen) do
-      :empty -> true
-      {tag, fields} -> init_map_line_empty?(tag, fields, negs, seen)
-    end
-  end
-
-  defp map_bdd_empty?(pos, negs, {_, lit, c, u, d}, seen) do
-    map_bdd_empty?(pos, [lit | negs], d, seen) and
-      case map_line_intersection(pos, lit, seen) do
-        :empty -> true
-        pos -> map_bdd_empty?(pos, negs, c, seen)
-      end and
-      map_bdd_empty?(pos, negs, u, seen)
+    bdd_lines_to_dnf(:map, [], {:open, []}, [], bdd, %{}) |> Enum.reverse()
   end
 
   defp map_line_intersection({tag, fields}, bdd_leaf(next_tag, next_fields), seen) do
@@ -3573,9 +3623,9 @@ defmodule Module.Types.Descr do
   Fetches the type of the value returned by accessing `key` on `map`
   with the assumption that the descr is exclusively a map (or dynamic).
 
-  It returns a two element tuple or `:error`. The first element says
-  if the type is dynamically optional or not, the second element is
-  the type. In static mode, optional keys are not allowed.
+  It returns a two element tuple, `:badkey`, or `:badmap`. The first
+  element says if the type is dynamically optional or not, the second
+  element is the type. In static mode, optional keys are not allowed.
 
   Being dynamically optional means that the field may be present
   (while statically optional means we need to consider the field as
@@ -3667,15 +3717,24 @@ defmodule Module.Types.Descr do
         :empty
 
       negative ->
+        # Negatives can only remove values from the field, so if adding
+        # the whole field does not change acc, there is nothing to remove
+        full_acc = field_opt_union(field, acc, %{})
+
         acc =
-          if map_pair_projection_keeps_full_fst?(negative, bdd) do
-            field_opt_union(field, acc, %{})
-          else
-            :lists.foldl(
-              fn {field, _}, acc -> field_opt_union(field, acc, %{}) end,
-              acc,
-              map_remove_negative(negative, field, bdd)
-            )
+          cond do
+            full_acc == acc ->
+              acc
+
+            map_pair_projection_keeps_full_fst?(negative, bdd) ->
+              full_acc
+
+            true ->
+              :lists.foldl(
+                fn {field, _}, acc -> field_opt_union(field, acc, %{}) end,
+                acc,
+                map_remove_negative(negative, field, bdd)
+              )
           end
 
         {acc, field, bdd, negative}
@@ -3696,7 +3755,18 @@ defmodule Module.Types.Descr do
   # remaining maps, the full key-value side survives; dually, if at least one
   # key-value sample avoids all negative key values, the full map-shape side
   # survives. If neither shortcut applies, we fall back to the regular split.
-  defp map_pair_projection_keeps_full_fst?(negative, bdd) do
+  #
+  # As the lines are not empty, if every negative remaining map requires a key
+  # the remaining map may not have, the remaining map without those keys avoids
+  # them all, so we can skip computing the union of the negatives.
+  defp map_pair_projection_keeps_full_fst?(negative, bdd_leaf(_, fields) = bdd) do
+    :lists.all(
+      fn {_neg_value, bdd_leaf(_, neg_fields)} -> map_line_avoids_neg?(fields, neg_fields) end,
+      negative
+    ) or map_pair_projection_keeps_full_fst_union?(negative, bdd)
+  end
+
+  defp map_pair_projection_keeps_full_fst_union?(negative, bdd) do
     neg_bdd =
       :lists.foldl(
         fn {_neg_value, neg_bdd}, acc -> map_union(neg_bdd, acc) end,
@@ -3790,12 +3860,10 @@ defmodule Module.Types.Descr do
       {dynamic, static} ->
         if map_only?(static) do
           with {:ok, dynamic_type} <- map_to_list_static(dynamic, fun) do
-            if descr_key?(static, :map) do
-              with {:ok, static_type} <- map_to_list_static(static, fun) do
-                {:ok, opt_union(static_type, dynamic(dynamic_type))}
-              end
-            else
-              {:ok, dynamic(dynamic_type)}
+            # The static part may hold no map, even if it has a map BDD
+            case map_to_list_static(static, fun) do
+              {:ok, static_type} -> {:ok, opt_union(static_type, dynamic(dynamic_type))}
+              :badmap -> {:ok, dynamic(dynamic_type)}
             end
           end
         else
@@ -3930,7 +3998,7 @@ defmodule Module.Types.Descr do
     {descr, field} =
       case type do
         :delete -> {descr, {none(), true}}
-        %{dynamic: dynamic} -> {dynamic(descr), {dynamic, false}}
+        %{dynamic: dynamic} -> {map_gradual(descr), {dynamic, false}}
         _ -> {descr, {type, false}}
       end
 
@@ -3962,6 +4030,15 @@ defmodule Module.Types.Descr do
 
     split_keys = map_split_keys_and_domains(key_descr)
     map_update_unchecked(descr, split_keys, {{:callback, type_fun}, on_missing}, return_type?)
+  end
+
+  # A gradual value makes the whole map gradual. If the static part may
+  # hold something other than maps, we return term(), which is a badmap.
+  defp map_gradual(:term), do: :term
+  defp map_gradual({_, _, _} = node), do: map_gradual(unfold(node))
+
+  defp map_gradual(descr) do
+    if map_only?(Map.delete(descr, :dynamic)), do: dynamic(descr), else: :term
   end
 
   defp map_update_unchecked(:term, _split_keys, _operation, _return_type?), do: :badmap
@@ -4093,13 +4170,31 @@ defmodule Module.Types.Descr do
       cond do
         maybe_negated_set ->
           # The key may be any atom outside of a finite set, so it may hit any
-          # of the named keys and the domains, which we update all at once
+          # of the named keys and the atom domain, which we update all at once.
+          # A key is either an atom or not, so other domains are updated
+          # separately and unioned. However, when putting a key that may be in
+          # any domain, we update all of them at once, as the union of both
+          # grows on chained puts. This is not necessary when absent keys are
+          # kept, as keys are not added.
           atom_keys = :lists.usort(optional_keys ++ :sets.to_list(maybe_negated_set))
           domains = if update_domains?, do: :lists.usort(domains), else: []
-          {map_update_widen(dnf, optional_keys, domains, operation, atom_keys), false}
+
+          {box_domains, widen_domains} =
+            if elem(operation, 1) != :keep and length(domains) == length(@domain_key_types),
+              do: {domains, []},
+              else: :lists.partition(&(&1 == :atom), domains)
+
+          descr = map_update_box(bdd, dnf, optional_keys, box_domains, operation, atom_keys)
+
+          descr =
+            if widen_domains == [],
+              do: descr,
+              else: opt_union(descr, map_update_widen(dnf, widen_domains, operation))
+
+          {descr, false}
 
         update_domains? ->
-          {map_update_domains(dnf, domains, operation), true}
+          {map_update_widen(dnf, :lists.usort(domains), operation), true}
 
         true ->
           {none(), true}
@@ -4185,7 +4280,7 @@ defmodule Module.Types.Descr do
     bdds =
       case map_dnf_pop_key(dnf, key) do
         :bdd_bot -> []
-        bdd -> [map_put_key_bdd(bdd, key, type, optional?)]
+        bdd -> [map_put_key_bdd(bdd, key, type, optional?, false)]
       end
 
     {bdds, if(old_value?, do: map_dnf_fetch_static(dnf, key))}
@@ -4240,7 +4335,7 @@ defmodule Module.Types.Descr do
     bdds =
       :lists.map(
         fn {{new_type, new_optional?}, rests} ->
-          map_put_key_bdd(map_union_all(rests), key, new_type, new_optional?)
+          map_put_key_bdd(map_union_all(rests), key, new_type, new_optional?, false)
         end,
         :maps.to_list(groups)
       )
@@ -4375,15 +4470,52 @@ defmodule Module.Types.Descr do
   end
 
   # Directly inserts a key of a given type into every positive and negative map.
-  defp map_put_key_bdd(bdd, key, value, optional?) do
-    bdd_map(bdd, fn
-      bdd_leaf(:closed, fields) when optional? and value == @none ->
-        bdd_leaf_new(:closed, fields)
+  #
+  # The open map without fields is the same as :bdd_top, so BDD operations may
+  # omit it. Therefore paths without a positive map, such as
+  # `map() and not %{a: integer()}`, end in an implicit open map, which must
+  # also receive the key. `positive?` tracks if the current path has a positive
+  # map and must be false on the initial call.
+  #
+  # Storing the key changes the literals and therefore their leaf keys, which
+  # may break the BDD order. We rebuild each node as is if its literal still
+  # comes before the literals of its branches, otherwise we compute it as
+  # (lit and c) or u or (d and not lit) using BDD operations, which keep the
+  # order. In practice, the remaining maps are often a single literal, so
+  # few nodes are visited.
+  defp map_put_key_bdd(:bdd_bot, _key, _value, _optional?, _positive?), do: :bdd_bot
+  defp map_put_key_bdd(:bdd_top, _key, _value, _optional?, true), do: :bdd_top
 
-      bdd_leaf(tag, fields) ->
-        bdd_leaf_new(tag, fields_store(key, {value, optional?}, fields))
-    end)
+  defp map_put_key_bdd(:bdd_top, key, value, optional?, false),
+    do: map_put_key_leaf(@map_top, key, value, optional?)
+
+  defp map_put_key_bdd(bdd_leaf(_, _) = leaf, key, value, optional?, _positive?),
+    do: map_put_key_leaf(leaf, key, value, optional?)
+
+  defp map_put_key_bdd({_, lit, c, u, d}, key, value, optional?, positive?) do
+    lit = map_put_key_leaf(lit, key, value, optional?)
+    c = map_put_key_bdd(c, key, value, optional?, true)
+    u = map_put_key_bdd(u, key, value, optional?, positive?)
+    d = map_put_key_bdd(d, key, value, optional?, positive?)
+
+    if map_put_key_before?(lit, c) and map_put_key_before?(lit, u) and
+         map_put_key_before?(lit, d) do
+      bdd_node_new(lit, c, u, d)
+    else
+      bdd_intersection(lit, c)
+      |> bdd_union(u)
+      |> bdd_union(bdd_difference(d, lit))
+    end
   end
+
+  defp map_put_key_leaf(bdd_leaf(:closed, _) = leaf, _key, value, true) when value == @none,
+    do: leaf
+
+  defp map_put_key_leaf(bdd_leaf(tag, fields), key, value, optional?),
+    do: bdd_leaf_new(tag, fields_store(key, {value, optional?}, fields))
+
+  defp map_put_key_before?(_lit, bdd) when bdd in [:bdd_top, :bdd_bot], do: true
+  defp map_put_key_before?(lit, bdd), do: lit < bdd_head(bdd)
 
   # Removes a key from all lines in a map DNF, returning the remaining maps.
   #
@@ -4467,40 +4599,6 @@ defmodule Module.Types.Descr do
     )
   end
 
-  # For each possible key domain, starting from the original map:
-  # 1. Split the positive and negative maps into {field, rest_of_map} for this domain.
-  # 2. Remove pairs excluded by the negative maps. Constants attach the new field now.
-  # 3. For callbacks, update each remaining pair's field, handling absent keys as requested.
-  # 4. Rebuild maps with the updated domain and union them into the result.
-  defp map_update_domains(dnf, domain_keys, operation) do
-    case :lists.usort(domain_keys) do
-      [domain] -> map_update_domain(dnf, domain, operation)
-      domains -> map_update_widen(dnf, [], domains, operation, [])
-    end
-  end
-
-  defp map_update_domain(dnf, domain, operation) do
-    pairs =
-      :lists.flatmap(
-        fn {tag, fields, negs} ->
-          {old_field, rest} = map_pop_domain_bdd(tag, fields, domain)
-
-          case map_split_negative_pairs_domain(negs, domain) do
-            :empty -> []
-            negative -> map_update_prepare_pairs(negative, old_field, rest, operation)
-          end
-        end,
-        dnf
-      )
-
-    :lists.foldl(
-      fn {new_field, rest}, acc -> map_rejoin_domain(rest, domain, new_field, acc) end,
-      {[], []},
-      map_update_maybe_apply_callback(pairs, operation)
-    )
-    |> map_update_domains_result()
-  end
-
   # Domain updates accumulate the updated maps separately from the unchanged
   # ones, so the empty map is excluded from the updated ones only once at the end.
   # Updated maps with a required key are never empty, so they are accumulated
@@ -4534,33 +4632,169 @@ defmodule Module.Types.Descr do
 
   defp map_union_pairs(bdds), do: bdds
 
-  # When the key may hit several named keys or domains, computing one alternative
-  # per key makes the number of lines grow exponentially on chained updates.
-  # Instead, we update all given named keys and domains at once in each line,
-  # which is a supertype of the union of the per-key updates. Each key and domain
-  # may keep its old value or have the new one.
+  # When the key may be any atom outside of a finite set, it may hit any named
+  # key and the atom domain, and computing one alternative per key makes the
+  # number of lines grow exponentially on chained updates. Instead of updating
+  # each line, we build a single map from the values of each key and domain over
+  # the whole type, where each updated key and domain may keep its old value or
+  # have the new one. Since every field is computed from the whole type, equal
+  # types give equal results, regardless of how they are written, and the result
+  # never grows on chained updates. This loses the correlation between keys,
+  # which is weak anyway, as any of them may have been updated.
   #
-  # A negative is kept only if, for every updated key and domain, it already
-  # contains the old values of the line. In this case, a map excluded by the
-  # negative is excluded because of a key we do not update, so it remains
-  # excluded. Other negatives are discarded, as done by the projection shortcut
-  # in map_update_project_pair/4, which is sound.
-  defp map_update_widen(dnf, keys, domains, operation, atom_keys) do
-    # Unless absent keys are kept, the key exists after the update
-    present? = elem(operation, 1) != :keep
+  # Widening each line instead, as done for other domains in map_update_widen/3,
+  # is not enough for atoms: a line's negatives may relate the values of different
+  # named keys, which cannot be kept when the keys are updated independently.
+  #
+  # The named keys include the ones mentioned only by negatives, as their
+  # values may be narrower than the domains, and the atom keys outside of
+  # the key type, so their values are kept when the atom domain is updated.
+  defp map_update_box(bdd, dnf, keys, domains, operation, atom_keys) do
+    named_keys =
+      :lists.foldl(
+        fn {_tag, fields, negs}, acc ->
+          acc = fields_fold(fields, acc, fn key, _field, acc -> [key | acc] end)
 
-    :lists.foldl(
-      fn {tag, fields, negs}, acc ->
-        key_updates =
-          :lists.flatmap(
-            fn key ->
-              old_field = map_fetch_field(tag, fields, key)
-              new_field = map_update_field(old_field, operation)
-              if field_empty?(new_field), do: [], else: [{key, old_field, new_field}]
+          :lists.foldl(
+            fn bdd_leaf(_, neg_fields), acc ->
+              fields_fold(neg_fields, acc, fn key, _field, acc -> [key | acc] end)
             end,
-            keys
+            acc,
+            negs
+          )
+        end,
+        atom_keys,
+        dnf
+      )
+      |> :lists.usort()
+
+    {fields, key_updates} =
+      :lists.foldr(
+        fn key, {fields, key_updates} ->
+          old_field = map_dnf_fetch_static(dnf, key)
+
+          case :lists.member(key, keys) and map_update_field(old_field, operation) do
+            false ->
+              {[{key, old_field} | fields], key_updates}
+
+            new_field ->
+              {[{key, old_field} | fields], [{key, old_field, new_field} | key_updates]}
+          end
+        end,
+        {[], []},
+        named_keys
+      )
+
+    key_updates =
+      :lists.filter(fn {_, _, new_field} -> not field_empty?(new_field) end, key_updates)
+
+    {tag, domain_updates} =
+      :lists.foldl(
+        fn domain, {tag, domain_updates} ->
+          old_type = map_get_domain(dnf, domain, none())
+
+          {type, domain_updates} =
+            with true <- :lists.member(domain, domains),
+                 {new_type, _} = field = map_update_field({old_type, true}, operation),
+                 false <- field_empty?(field) do
+              {opt_union(old_type, new_type), [{domain, old_type, new_type} | domain_updates]}
+            else
+              _ -> {old_type, domain_updates}
+            end
+
+          {map_replace_domain(tag, domain, type), domain_updates}
+        end,
+        {:closed, []},
+        @domain_key_types
+      )
+
+    updates =
+      :lists.map(fn {_, {old, _}, {new, _}} -> {old, new} end, key_updates) ++
+        :lists.map(fn {_, old, new} -> {old, new} end, domain_updates)
+
+    cond do
+      updates == [] ->
+        none()
+
+      # Absent keys are kept and no key or domain is present, so the maps are unchanged
+      elem(operation, 1) == :keep and
+          :lists.all(fn {old, new} -> empty?(old) and empty?(new) end, updates) ->
+        %{map: bdd}
+
+      true ->
+        # If the key must exist and there is a single candidate, it is the one updated
+        replace? = match?({[_], [], :reject}, {key_updates, domain_updates, elem(operation, 1)})
+
+        fields =
+          :lists.foldl(
+            fn {key, old_field, new_field}, fields ->
+              field = if replace?, do: new_field, else: field_opt_union(old_field, new_field, %{})
+              fields_store(key, field, fields)
+            end,
+            fields,
+            key_updates
           )
 
+        tag = if tag == fields_from_keys(@domain_key_types, term()), do: :open, else: tag
+        output = map_new(tag, fields)
+
+        # The box contains the original maps, see map_update_present?/3
+        present? = map_update_present?(operation, dnf, updates)
+
+        case operation do
+          _ when not present? ->
+            %{map: output}
+
+          # A value is put in one of the keys or domains, so we remove the maps without it.
+          # When all domains are updated, we do not, as smaller keys are widened in their
+          # non-atom domains, which does not remove them, and their results must be smaller.
+          {{:constant, {type, false}}, mode}
+          when mode != :keep and length(domains) != length(@domain_key_types) ->
+            unset = map_update_box_unset(keys, domains, atom_keys, type)
+            opt_difference(%{map: output}, %{map: unset})
+
+          _ ->
+            map_update_domains_add(output, fields, {[], []}) |> map_update_domains_result()
+        end
+    end
+  end
+
+  # Maps where all keys and domains of the key type are unset or hold
+  # a value outside of type. The atom keys outside of the key type are
+  # unconstrained.
+  defp map_update_box_unset(keys, domains, atom_keys, type) do
+    not_type = opt_negation(type)
+    tag = :lists.foldl(&map_replace_domain(&2, &1, not_type), :open, domains)
+
+    fields =
+      :lists.foldl(
+        fn key, fields ->
+          field = if :lists.member(key, keys), do: {not_type, true}, else: {term(), true}
+          fields_store(key, field, fields)
+        end,
+        @fields_new,
+        :lists.usort(keys ++ atom_keys)
+      )
+
+    map_new(tag, fields)
+  end
+
+  # Updates the given domains at once in each line, where each domain may keep
+  # its old value or have the new one. When the key may hit several domains,
+  # this is a supertype of the union of the per-domain updates, which would
+  # make the number of lines grow exponentially on chained updates.
+  #
+  # A negative is kept only if, for every updated domain, it already contains
+  # the old values of the line. In this case, a map excluded by the negative is
+  # excluded because of a key we do not update, so it remains excluded. Other
+  # negatives are discarded, as done by the projection shortcut in
+  # map_update_project_pair/4, which is sound. Since domain keys are never
+  # required, the discarded negatives only lose facts about some key existing
+  # in the updated domains, such as two negatives implying there are at least
+  # two keys in them.
+  defp map_update_widen(dnf, domains, operation) do
+    :lists.foldl(
+      fn {tag, fields, negs}, acc ->
         domain_updates =
           :lists.flatmap(
             fn domain ->
@@ -4571,48 +4805,29 @@ defmodule Module.Types.Descr do
             domains
           )
 
-        if key_updates == [] and domain_updates == [] do
+        if domain_updates == [] do
           acc
         else
-          # If the key must exist and there is a single candidate, it is the one updated
-          replace? =
-            match?({[_], [], :reject}, {key_updates, domain_updates, elem(operation, 1)})
-
-          {output_tag, output_fields} =
-            map_widen_literal(tag, fields, key_updates, domain_updates, atom_keys, replace?)
-
-          output = map_new(output_tag, output_fields)
+          output = map_new(map_widen_domains(tag, domain_updates, false), fields)
 
           output =
             :lists.foldl(
               fn bdd_leaf(neg_tag, neg_fields), output ->
-                if map_widen_keeps_negative?(neg_tag, neg_fields, key_updates, domain_updates) do
-                  {neg_tag, neg_fields} =
-                    map_widen_literal(
-                      neg_tag,
-                      neg_fields,
-                      key_updates,
-                      domain_updates,
-                      atom_keys,
-                      replace?
-                    )
-
-                  map_difference(output, map_new(neg_tag, neg_fields))
-                else
-                  output
+                case map_widen_domains(neg_tag, domain_updates, true) do
+                  :discard -> output
+                  neg_tag -> map_difference(output, map_new(neg_tag, neg_fields))
                 end
               end,
               output,
               negs
             )
 
-          present? =
-            present? and
-              (:lists.any(fn {_, _, {type, _}} -> not empty?(type) end, key_updates) or
-                 :lists.any(fn {_, _, type} -> not empty?(type) end, domain_updates))
+          # The widened line contains the original line, see map_update_present?/3
+          updates = :lists.map(fn {_, old, new} -> {old, new} end, domain_updates)
+          present? = map_update_present?(operation, [{tag, fields, negs}], updates)
 
           if present? do
-            map_update_domains_add(output, output_fields, acc)
+            map_update_domains_add(output, fields, acc)
           else
             {updated, unchanged} = acc
             {updated, [output | unchanged]}
@@ -4625,6 +4840,31 @@ defmodule Module.Types.Descr do
     |> map_update_domains_result()
   end
 
+  # Returns true if the updated maps are not empty, given the old and new types
+  # of the updated keys and domains. When a key is set, the updated maps are not
+  # empty. Unless absent keys are kept: then the keys of the original maps are
+  # kept, unless a value is removed, so an update that contains the original maps
+  # is only empty if one of the original lines may be empty. A line may be empty
+  # if all of its fields are optional and each negative has a required field.
+  defp map_update_present?({_, :keep}, dnf, updates) do
+    not :lists.any(fn {old, new} -> empty?(new) and not empty?(old) end, updates) and
+      :lists.all(
+        fn {_tag, fields, negs} ->
+          :lists.any(fn {_key, {_type, optional?}} -> not optional? end, fields) or
+            :lists.any(
+              fn bdd_leaf(_tag, neg_fields) ->
+                :lists.all(fn {_key, {_type, optional?}} -> optional? end, neg_fields)
+              end,
+              negs
+            )
+        end,
+        dnf
+      )
+  end
+
+  defp map_update_present?(_operation, _dnf, updates),
+    do: :lists.any(fn {_old, new} -> not empty?(new) end, updates)
+
   defp map_fetch_field(tag, fields, key) do
     case fields_find(key, fields) do
       {:ok, field} -> field
@@ -4632,124 +4872,24 @@ defmodule Module.Types.Descr do
     end
   end
 
-  defp map_widen_literal(tag, fields, key_updates, domain_updates, atom_keys, replace?) do
-    fields =
-      if :lists.keyfind(:atom, 1, domain_updates) != false,
-        do: map_domain_protect_fields(tag, fields, atom_keys),
-        else: fields
-
-    fields =
-      :lists.foldl(
-        fn {key, _old_field, new_field}, fields ->
-          field =
-            if replace?,
-              do: new_field,
-              else: field_opt_union(map_fetch_field(tag, fields, key), new_field, %{})
-
-          fields_store(key, field, fields)
-        end,
-        fields,
-        key_updates
-      )
-
-    tag =
-      :lists.foldl(
-        fn {domain, _old_type, new_type}, acc_tag ->
-          map_replace_domain(
-            acc_tag,
-            domain,
-            opt_union(map_domain_tag_to_type(tag, domain), new_type)
-          )
-        end,
-        tag,
-        domain_updates
-      )
-
-    {tag, fields}
-  end
-
-  defp map_widen_keeps_negative?(neg_tag, neg_fields, key_updates, domain_updates) do
-    :lists.all(
-      fn {key, old_field, _} ->
-        field_subtype?(old_field, map_fetch_field(neg_tag, neg_fields, key))
+  # Widens the domains of a literal. Negatives are discarded, returning
+  # :discard, unless they contain the old values of the line for every
+  # updated domain (see map_update_widen/3).
+  defp map_widen_domains(tag, domain_updates, negative?) do
+    :lists.foldl(
+      fn {domain, old_type, new_type}, acc_tag ->
+        type = map_domain_tag_to_type(tag, domain)
+        if negative? and not subtype?(old_type, type), do: throw(:discard)
+        map_replace_domain(acc_tag, domain, opt_union(type, new_type))
       end,
-      key_updates
-    ) and
-      :lists.all(
-        fn {domain, old_type, _} ->
-          subtype?(old_type, map_domain_tag_to_type(neg_tag, domain))
-        end,
-        domain_updates
-      )
-  end
-
-  defp map_split_negative_pairs_domain(negs, domain_key),
-    do: map_split_negative_pairs_domain(negs, domain_key, [])
-
-  defp map_split_negative_pairs_domain([bdd_leaf(:open, []) | _negs], _domain_key, _acc),
-    do: :empty
-
-  defp map_split_negative_pairs_domain([bdd_leaf(tag, fields) | negs], domain_key, acc),
-    do:
-      map_split_negative_pairs_domain(negs, domain_key, [
-        map_pop_domain_bdd(tag, fields, domain_key) | acc
-      ])
-
-  defp map_split_negative_pairs_domain([], _domain_key, acc), do: acc
-
-  # Rebuild maps by adding the updated field to the remaining map:
-  # 1. If optional?, include the remaining map unchanged.
-  # 2. For each alternative in rest, allow old_type or new_type in the domain.
-  #    Keep named keys and other domains unchanged.
-  # 3. Add values in new_type but not old_type to each negative's domain, then
-  #    subtract it to preserve its restrictions on the remaining entries.
-  # 4. Accumulate the rebuilt maps separately from the unchanged map alternatives
-  #    from step 1, as the empty map is excluded from the rebuilt maps at the end.
-  defp map_rejoin_domain(rest, domain, {new_type, optional?}, {updated, unchanged}) do
-    unchanged = if optional?, do: [rest | unchanged], else: unchanged
-
-    if empty?(new_type) do
-      {updated, unchanged}
-    else
-      :lists.foldl(
-        fn {tag, fields, negs}, {updated, unchanged} ->
-          old_type = map_domain_tag_to_type(tag, domain)
-          added_type = bare_difference(new_type, old_type)
-          output_type = opt_union(old_type, new_type)
-          output = map_new(map_replace_domain(tag, domain, output_type), fields)
-
-          output =
-            :lists.foldl(
-              fn bdd_leaf(neg_tag, neg_fields), output ->
-                neg_type = opt_union(map_domain_tag_to_type(neg_tag, domain), added_type)
-                negative = map_new(map_replace_domain(neg_tag, domain, neg_type), neg_fields)
-                map_difference(output, negative)
-              end,
-              output,
-              negs
-            )
-
-          map_update_domains_add(output, fields, {updated, unchanged})
-        end,
-        {updated, unchanged},
-        map_bdd_to_dnf_remove_empty(rest)
-      )
-    end
+      tag,
+      domain_updates
+    )
+  catch
+    :discard -> :discard
   end
 
   # Stores the given atom keys explicitly, so they are not affected by atom domain updates
-  defp map_domain_protect_fields(tag, fields, atom_keys) do
-    :lists.foldl(
-      fn key, fields ->
-        if fields_is_key(key, fields),
-          do: fields,
-          else: fields_store(key, map_key_tag_to_field(tag), fields)
-      end,
-      fields,
-      atom_keys
-    )
-  end
-
   defp map_replace_domain(:open, _domain_key, :term), do: :open
 
   defp map_replace_domain(:open, domain_key, type) do
@@ -4790,34 +4930,14 @@ defmodule Module.Types.Descr do
     do: map_put(unfold(node), key_descr, type)
 
   def map_put(descr, key_descr, type) do
-    if key_descr in [:term, %{dynamic: :term}] and type in [:term, %{dynamic: :term}] do
-      cond do
-        not map_descr_only?(descr) or empty?(descr) ->
-          :badmap
-
-        gradual?(type) or gradual?(descr) ->
-          {:ok, dynamic(opt_difference(open_map(), empty_map()))}
-
-        true ->
-          {:ok, opt_difference(open_map(), empty_map())}
-      end
-    else
-      map_put_shared(descr, map_split_keys_and_domains(key_descr), type)
-    end
-  end
-
-  defp map_descr_only?(descr) do
-    case :maps.take(:dynamic, descr) do
-      :error -> descr_key?(descr, :map) and map_only?(descr)
-      {dynamic, static} -> descr_key?(dynamic, :map) and map_only?(static)
-    end
+    map_put_shared(descr, map_split_keys_and_domains(key_descr), type)
   end
 
   # Putting is a forced update that does not compute the old values
   defp map_put_shared(descr, split_keys, type) do
     {descr, type} =
       case type do
-        %{dynamic: dynamic} -> {dynamic(descr), dynamic}
+        %{dynamic: dynamic} -> {map_gradual(descr), dynamic}
         _ -> {descr, type}
       end
 
@@ -4892,7 +5012,7 @@ defmodule Module.Types.Descr do
   end
 
   defp map_get_static(%{}, _split_keys), do: {:ok, none()}
-  defp map_get_static(:term, _split_keys), do: {:ok, term()}
+  defp map_get_static(:term, split_keys), do: map_get_static(%{map: @map_top}, split_keys)
 
   defp map_get_static_dnf(bdd, dnf, split_keys) do
     {required_keys, optional_keys, maybe_negated_set, required_domains, optional_domains} =
@@ -4968,7 +5088,8 @@ defmodule Module.Types.Descr do
           {[], :sets.to_list(dynamic_union), :sets.union(static_negation, dynamic_union)}
 
         {%{atom: {:negation, static_negation}}, %{atom: {:negation, dynamic_negation}}} ->
-          {[], [], :sets.union(dynamic_negation, static_negation)}
+          # The key may be any atom outside of either negation
+          {[], [], :sets.intersection(dynamic_negation, static_negation)}
 
         {%{}, %{atom: {:union, dynamic_union}}} ->
           {[], :sets.to_list(dynamic_union), nil}
@@ -4997,68 +5118,80 @@ defmodule Module.Types.Descr do
     {[], [], nil, to_domain_keys(key_descr), []}
   end
 
-  # Short-circuits if it finds a non-empty map literal in the union.
-  # Since the algorithm is recursive, we implement the short-circuiting
-  # as throw/catch.
-  defp map_empty?(bdd, seen) do
-    key = empty_bdd_seen_key(:map, bdd)
+  # Short-circuits if it finds a non-empty map line in the union.
+  defp map_empty?(bdd, seen), do: bdd_empty?(:map, bdd, seen)
 
-    if :erlang.is_map_key(key, seen) do
-      true
-    else
-      seen = Map.put(seen, key, true)
+  defp map_line_empty?(tag, fields, negs), do: map_line_empty?(tag, fields, negs, %{})
 
-      # We check the emptiness of the fields because map_literal_intersection
-      # will not return :empty on fields that are set to none() and that exist
-      # just in one map, but not the other.
-      map_bdd_empty?({:open, []}, [], bdd, seen)
-    end
-  end
-
-  defp init_map_line_empty?(tag, fields, negs), do: init_map_line_empty?(tag, fields, negs, %{})
-
-  defp init_map_line_empty?(tag, fields, negs, seen) do
+  defp map_line_empty?(tag, fields, negs, seen) do
     :lists.any(
       fn {_key, {type, optional?}} -> not optional? and empty_seen?(type, seen) end,
       fields_to_list(fields)
     ) or
-      map_line_empty?(tag, fields, negs, seen)
+      (not map_line_avoids_negs?(fields, negs) and
+         map_line_negs_empty?(tag, fields, negs, seen))
   end
 
-  # These positives get checked once when calling init_map_line_empty?, and then every time
+  # If every negative requires a key that the positive may not have,
+  # the positive without all of those keys is not in any negative,
+  # so the line is not empty. This avoids splitting the line on each
+  # negative, which is common when subtracting previous clauses.
+  defp map_line_avoids_negs?(_fields, []), do: false
+
+  defp map_line_avoids_negs?(fields, negs) do
+    :lists.all(
+      fn bdd_leaf(_neg_tag, neg_fields) -> map_line_avoids_neg?(fields, neg_fields) end,
+      negs
+    )
+  end
+
+  # Walks the sorted fields of the positive and of the negative at once,
+  # looking for a key required by the negative which the positive may lack.
+  defp map_line_avoids_neg?([{k1, _} | t1], [{k2, _} | _] = l2) when k1 < k2,
+    do: map_line_avoids_neg?(t1, l2)
+
+  defp map_line_avoids_neg?([{k, {_, optional?}} | t1], [{k, {_, neg_optional?}} | t2]),
+    do: (optional? and not neg_optional?) or map_line_avoids_neg?(t1, t2)
+
+  # The key is only in the negative, so the positive may lack it
+  defp map_line_avoids_neg?(l1, [{_, {_, neg_optional?}} | t2]),
+    do: not neg_optional? or map_line_avoids_neg?(l1, t2)
+
+  defp map_line_avoids_neg?(_l1, []), do: false
+
+  # These positives get checked once when calling map_line_empty?, and then every time
   # an intersection or difference is computed, its emptiness is checked again.
   # So they are all necessarily non-empty.
-  defp map_line_empty?(_, _pos, [], _seen), do: false
+  defp map_line_negs_empty?(_, _pos, [], _seen), do: false
 
-  defp map_line_empty?(_, _, [bdd_leaf(:open, []) | _], _seen), do: true
+  defp map_line_negs_empty?(_, _, [bdd_leaf(:open, []) | _], _seen), do: true
 
-  defp map_line_empty?(:open, fs, [bdd_leaf(:closed, _) | negs], seen),
-    do: map_line_empty?(:open, fs, negs, seen)
+  defp map_line_negs_empty?(:open, fs, [bdd_leaf(:closed, _) | negs], seen),
+    do: map_line_negs_empty?(:open, fs, negs, seen)
 
-  defp map_line_empty?(tag, fields, [bdd_leaf(neg_tag, neg_fields) | negs], seen) do
+  defp map_line_negs_empty?(tag, fields, [bdd_leaf(neg_tag, neg_fields) | negs], seen) do
     if map_check_domain_keys?(tag, neg_tag, seen) do
       if tag == :closed or neg_tag == :open do
         # This implements the same map line check as tuples
-        map_line_meet_empty?(fields, neg_fields, tag, neg_tag, [], negs, seen)
+        case map_line_disjoint(fields, neg_fields, tag, neg_tag, [], seen) do
+          :disjoint -> map_line_negs_empty?(tag, fields, negs, seen)
+          entries -> map_line_meet_empty?(entries, tag, [], negs, seen)
+        end
       else
         map_line_fields_empty?(fields, neg_fields, tag, neg_tag, fields, negs, seen)
       end
     else
-      map_line_empty?(tag, fields, negs, seen)
+      map_line_negs_empty?(tag, fields, negs, seen)
     end
   catch
-    :closed -> map_line_empty?(tag, fields, negs, seen)
+    :closed -> map_line_negs_empty?(tag, fields, negs, seen)
   end
 
-  defp map_line_meet_empty?(
-         [{k1, f1} | t1],
-         [{k2, _} | _] = l2,
-         tag,
-         neg_tag,
-         acc_meet,
-         negs,
-         seen
-       )
+  # Aligns the fields of the positive and negative maps, checking upfront if
+  # any field is disjoint. If so, the negative map is disjoint from the line,
+  # so we skip it before splitting the line on earlier fields. Meets are only
+  # computed later, on the fields we split.
+  defp map_line_disjoint([{k1, f1} | t1], [{k2, _} | _] = l2, tag, neg_tag, acc, seen)
        when k1 < k2 do
     {_, optional1?} = f1
 
@@ -5066,94 +5199,102 @@ defmodule Module.Types.Descr do
       # The key is only in the positive map, which means the difference
       # with a negative open tag (all possible types) tag will surely be empty.
       neg_tag == :open ->
-        map_line_meet_empty?(t1, l2, tag, neg_tag, [{k1, f1} | acc_meet], negs, seen)
+        map_line_disjoint(t1, l2, tag, neg_tag, [{k1, f1, :covered, t1} | acc], seen)
 
-      # In this case the difference will never be empty, so we can skip ahead.
+      # The key is required in the positive map but not in the closed negative map.
       neg_tag == :closed and not optional1? ->
-        throw(:closed)
+        :disjoint
 
       true ->
         f2 = map_key_tag_to_field(neg_tag)
-        map_line_meet_empty?(k1, f1, f2, t1, l2, tag, neg_tag, acc_meet, negs, seen)
+        map_line_disjoint(k1, f1, f2, t1, l2, tag, neg_tag, acc, seen)
     end
   end
 
-  defp map_line_meet_empty?(
-         [{k1, _} | _] = l1,
-         [{k2, f2} | t2],
-         tag,
-         neg_tag,
-         acc_meet,
-         negs,
-         seen
-       )
+  defp map_line_disjoint([{k1, _} | _] = l1, [{k2, f2} | t2], tag, neg_tag, acc, seen)
        when k1 > k2 do
     # The keys is only in the negative map and the positive map is closed,
-    # in that case, this field is not_set(), and its difference with the
-    # negative map type is empty iff the negative type is optional.
+    # in that case, this field is not_set(), and it is disjoint from the
+    # negative map type if the negative type is required.
     {_, optional2?} = f2
 
     if tag == :closed and not optional2? do
-      throw(:closed)
+      :disjoint
     else
       f1 = map_key_tag_to_field(tag)
-      map_line_meet_empty?(k2, f1, f2, l1, t2, tag, neg_tag, acc_meet, negs, seen)
+      map_line_disjoint(k2, f1, f2, l1, t2, tag, neg_tag, acc, seen)
     end
   end
 
-  defp map_line_meet_empty?([{k, f1} | t1], [{_, f2} | t2], tag, neg_tag, acc_meet, negs, seen) do
-    map_line_meet_empty?(k, f1, f2, t1, t2, tag, neg_tag, acc_meet, negs, seen)
+  defp map_line_disjoint([{k, f1} | t1], [{_, f2} | t2], tag, neg_tag, acc, seen) do
+    map_line_disjoint(k, f1, f2, t1, t2, tag, neg_tag, acc, seen)
   end
 
-  defp map_line_meet_empty?([{k1, f1} | t1], [], tag, neg_tag, acc_meet, negs, seen) do
+  defp map_line_disjoint([{k1, f1} | t1], [], tag, neg_tag, acc, seen) do
     f2 = map_key_tag_to_field(neg_tag)
-    map_line_meet_empty?(k1, f1, f2, t1, [], tag, neg_tag, acc_meet, negs, seen)
+    map_line_disjoint(k1, f1, f2, t1, [], tag, neg_tag, acc, seen)
   end
 
-  defp map_line_meet_empty?([], [{k2, f2} | t2], tag, neg_tag, acc_meet, negs, seen) do
+  defp map_line_disjoint([], [{k2, f2} | t2], tag, neg_tag, acc, seen) do
     f1 = map_key_tag_to_field(tag)
-    map_line_meet_empty?(k2, f1, f2, [], t2, tag, neg_tag, acc_meet, negs, seen)
+    map_line_disjoint(k2, f1, f2, [], t2, tag, neg_tag, acc, seen)
   end
 
-  defp map_line_meet_empty?([], [], _tag, _neg_tag, _acc_meet, _negs, _seen) do
-    true
+  defp map_line_disjoint([], [], _tag, _neg_tag, acc, _seen) do
+    :lists.reverse(acc)
   end
 
-  defp map_line_meet_empty?(
+  defp map_line_disjoint(
          key,
-         {type, optional?},
-         {neg_type, neg_optional?},
+         {type, optional?} = f1,
+         {neg_type, neg_optional?} = f2,
          t1,
          t2,
          tag,
          neg_tag,
+         acc,
+         seen
+       ) do
+    # Two fields are disjoint if their types are disjoint and not both optional
+    if not (optional? and neg_optional?) and disjoint_seen?(type, neg_type, seen) do
+      :disjoint
+    else
+      map_line_disjoint(t1, t2, tag, neg_tag, [{key, f1, f2, t1} | acc], seen)
+    end
+  end
+
+  # Walks the aligned fields, where t1 are the positive fields after each key.
+  defp map_line_meet_empty?([{key, f1, :covered, _t1} | entries], tag, acc_meet, negs, seen) do
+    map_line_meet_empty?(entries, tag, [{key, f1} | acc_meet], negs, seen)
+  end
+
+  defp map_line_meet_empty?(
+         [{key, {type, optional?} = f1, {neg_type, neg_optional?}, t1} | entries],
+         tag,
          acc_meet,
          negs,
          seen
        ) do
-    meet = bare_intersection(type, neg_type)
-    meet_optional? = optional? and neg_optional?
+    diff = bare_difference(type, neg_type)
+    diff_optional? = optional? and not neg_optional?
 
-    if field_empty_seen?(meet, meet_optional?, seen) do
-      # This negative map is disjoint from the current line at this field.
-      reverse_meet = :lists.reverse(acc_meet, [{key, {type, optional?}} | t1])
-      map_line_empty?(tag, reverse_meet, negs, seen)
+    if field_empty_seen?(diff, diff_optional?, seen) do
+      # The field is a subtype of the negative field, so their intersection is the field.
+      map_line_meet_empty?(entries, tag, [{key, f1} | acc_meet], negs, seen)
     else
-      diff = bare_difference(type, neg_type)
-      diff_optional? = optional? and not neg_optional?
-      new_acc_meet = [{key, {meet, meet_optional?}} | acc_meet]
+      reverse_meet = :lists.reverse(acc_meet, [{key, {diff, diff_optional?}} | t1])
 
-      if field_empty_seen?(diff, diff_optional?, seen) do
-        # The field is a subtype of the negative field, so their intersection is type.
-        map_line_meet_empty?(t1, t2, tag, neg_tag, new_acc_meet, negs, seen)
+      # The meet is only computed if the difference is empty
+      if map_line_negs_empty?(tag, reverse_meet, negs, seen) do
+        meet = {bare_intersection(type, neg_type), optional? and neg_optional?}
+        map_line_meet_empty?(entries, tag, [{key, meet} | acc_meet], negs, seen)
       else
-        reverse_meet = :lists.reverse(acc_meet, [{key, {diff, diff_optional?}} | t1])
-
-        map_line_empty?(tag, reverse_meet, negs, seen) and
-          map_line_meet_empty?(t1, t2, tag, neg_tag, new_acc_meet, negs, seen)
+        false
       end
     end
   end
+
+  defp map_line_meet_empty?([], _tag, _acc_meet, _negs, _seen), do: true
 
   defp map_line_fields_empty?(
          [{k1, f1} | t1],
@@ -5253,7 +5394,7 @@ defmodule Module.Types.Descr do
     optional? = optional1? and not optional2?
 
     field_empty_seen?(diff, optional?, seen) or
-      map_line_empty?(tag, fields_store(key, {diff, optional?}, fields), negs, seen)
+      map_line_negs_empty?(tag, fields_store(key, {diff, optional?}, fields), negs, seen)
   end
 
   # Verify the domain condition from equation (22) in paper ICFP'23 https://www.irif.fr/~gc/papers/icfp23.pdf
@@ -5284,13 +5425,6 @@ defmodule Module.Types.Descr do
       end,
       fields_to_list(pos_domains)
     )
-  end
-
-  # Split out the residual domain field without removing its domain association.
-  # A map literal constrains every key in a residual domain uniformly and cannot
-  # require such a key to exist.
-  defp map_pop_domain_bdd(tag, fields, domain_key) do
-    {{map_domain_tag_to_type(tag, domain_key), true}, map_new(tag, fields)}
   end
 
   defp map_to_quoted(bdd, recur, opts) do
@@ -5338,9 +5472,21 @@ defmodule Module.Types.Descr do
   end
 
   defp map_literal_to_quoted({domains, fields}, recur, opts) when is_list(domains) do
-    domain_fields = map_domain_fields_to_quoted(fields_to_list(domains), recur, opts)
-    regular_fields_quoted = map_fields_to_quoted(:closed, fields, recur, opts)
-    {:%{}, [], domain_fields ++ regular_fields_quoted}
+    domains = fields_to_list(domains)
+
+    # When all domains are given, the ones with any value are written as ...
+    {prefix, tag, domains} =
+      with true <- length(domains) == length(@domain_key_types),
+           [_ | _] = open <- :lists.filter(fn {_, type} -> term_type?(type) end, domains) do
+        tag = if :lists.keymember(:atom, 1, open), do: :open, else: :closed
+        {[{:..., [], nil}], tag, domains -- open}
+      else
+        _ -> {[], :closed, domains}
+      end
+
+    domain_fields = map_domain_fields_to_quoted(domains, recur, opts)
+    regular_fields_quoted = map_fields_to_quoted(tag, fields, recur, opts)
+    {:%{}, [], prefix ++ domain_fields ++ regular_fields_quoted}
   end
 
   defp map_literal_to_quoted({tag, fields}, recur, opts) do
@@ -5682,64 +5828,15 @@ defmodule Module.Types.Descr do
   defp tuple_difference(bdd1, bdd2),
     do: bdd_difference(bdd1, bdd2)
 
-  # Converts a tuple BDD to DNF lines with the intersection of their positive
-  # literals. We intersect the positive literals as we traverse the BDD, so
-  # we can discard whole subtrees as soon as their sizes are disjoint. The
-  # emptiness of the elements is checked once per line, see tuple_line_elements_empty?/2.
-  defp tuple_bdd_to_dnf(acc, _pos, _negs, :bdd_bot), do: acc
-  defp tuple_bdd_to_dnf(acc, {tag, elements}, negs, :bdd_top), do: [{tag, elements, negs} | acc]
-
-  defp tuple_bdd_to_dnf(acc, pos, negs, bdd_leaf(_, _) = lit) do
-    case tuple_line_intersection(pos, lit) do
-      :empty -> acc
-      {tag, elements} -> [{tag, elements, negs} | acc]
-    end
-  end
-
-  defp tuple_bdd_to_dnf(acc, pos, negs, {_, lit, c, u, d}) do
-    acc = tuple_bdd_to_dnf(acc, pos, negs, u)
-
-    acc =
-      case tuple_line_intersection(pos, lit) do
-        :empty -> acc
-        pos -> tuple_bdd_to_dnf(acc, pos, negs, c)
-      end
-
-    tuple_bdd_to_dnf(acc, pos, [lit | negs], d)
-  end
-
-  # Same as tuple_bdd_to_dnf/4 but checks if all lines are empty,
-  # stopping as soon as it finds a non-empty one.
-  defp tuple_bdd_empty?(_pos, _negs, :bdd_bot, _seen), do: true
-
-  defp tuple_bdd_empty?({tag, elements}, negs, :bdd_top, seen),
-    do: tuple_line_empty_seen?(tag, elements, negs, seen)
-
-  defp tuple_bdd_empty?(pos, negs, bdd_leaf(_, _) = lit, seen) do
-    case tuple_line_intersection(pos, lit) do
-      :empty -> true
-      {tag, elements} -> tuple_line_empty_seen?(tag, elements, negs, seen)
-    end
-  end
-
-  defp tuple_bdd_empty?(pos, negs, {_, lit, c, u, d}, seen) do
-    tuple_bdd_empty?(pos, [lit | negs], d, seen) and
-      case tuple_line_intersection(pos, lit) do
-        :empty -> true
-        pos -> tuple_bdd_empty?(pos, negs, c, seen)
-      end and
-      tuple_bdd_empty?(pos, negs, u, seen)
-  end
-
-  defp tuple_line_empty_seen?(tag, elements, negs, seen) do
+  defp tuple_line_empty?(tag, elements, negs, seen) do
     cond do
       tuple_line_elements_empty?(elements, seen) -> true
       negs == [] -> false
-      true -> tuple_line_empty?(tag, elements, negs, seen)
+      true -> tuple_line_negs_empty?(tag, elements, negs, seen)
     end
   end
 
-  defp tuple_line_intersection({tag1, elements1}, bdd_leaf(tag2, elements2)) do
+  defp tuple_line_intersection({tag1, elements1}, bdd_leaf(tag2, elements2), _seen) do
     case tuple_sizes_strategy(tag1, length(elements1), tag2, length(elements2)) do
       :disjoint ->
         :empty
@@ -5760,28 +5857,19 @@ defmodule Module.Types.Descr do
     zip_intersection(rest1, rest2, [intersection_fun.(type1, type2) | acc], intersection_fun)
   end
 
-  defp tuple_empty?(bdd, seen) do
-    key = empty_bdd_seen_key(:tuple, bdd)
+  defp tuple_empty?(bdd, seen), do: bdd_empty?(:tuple, bdd, seen)
 
-    if :erlang.is_map_key(key, seen) do
-      true
-    else
-      seen = Map.put(seen, key, true)
+  defp tuple_line_negs_empty?(tag, elements, negs),
+    do: tuple_line_negs_empty?(tag, elements, negs, %{})
 
-      tuple_bdd_empty?({:open, []}, [], bdd, seen)
-    end
-  end
-
-  defp tuple_line_empty?(tag, elements, negs), do: tuple_line_empty?(tag, elements, negs, %{})
-
-  defp tuple_line_empty?(_, _, [], _seen), do: false
+  defp tuple_line_negs_empty?(_, _, [], _seen), do: false
 
   # Open empty negation makes it empty
-  defp tuple_line_empty?(_, _, [bdd_leaf(:open, []) | _], _seen), do: true
+  defp tuple_line_negs_empty?(_, _, [bdd_leaf(:open, []) | _], _seen), do: true
   # Open positive can't be emptied by a single closed negative
-  defp tuple_line_empty?(:open, _pos, [bdd_leaf(:closed, _)], _seen), do: false
+  defp tuple_line_negs_empty?(:open, _pos, [bdd_leaf(:closed, _)], _seen), do: false
 
-  defp tuple_line_empty?(tag, elements, [bdd_leaf(neg_tag, neg_elements) | negs], seen) do
+  defp tuple_line_negs_empty?(tag, elements, [bdd_leaf(neg_tag, neg_elements) | negs], seen) do
     n = length(elements)
     m = length(neg_elements)
 
@@ -5789,17 +5877,25 @@ defmodule Module.Types.Descr do
     # 1. When removing larger tuples from a fixed-size positive tuple
     # 2. When removing smaller tuples from larger tuples
     if (tag == :closed and n < m) or (neg_tag == :closed and n > m) do
-      tuple_line_empty?(tag, elements, negs, seen)
+      tuple_line_negs_empty?(tag, elements, negs, seen)
     else
-      tuple_elements_empty?([], tag, elements, neg_elements, negs, seen) and
-        tuple_empty_arity?(n, m, tag, elements, neg_tag, negs, seen)
+      # Compute all meets upfront. If any of them is empty, the negative tuple
+      # is disjoint from the line, so we skip it before splitting the line on
+      # earlier elements.
+      case tuple_elements_meets(elements, neg_elements, [], seen) do
+        :disjoint ->
+          tuple_line_negs_empty?(tag, elements, negs, seen)
+
+        meets ->
+          tuple_elements_empty?([], tag, elements, neg_elements, meets, negs, seen) and
+            tuple_empty_arity?(n, m, tag, elements, neg_tag, negs, seen)
+      end
     end
   end
 
-  # Recursively check elements for emptiness
-  defp tuple_elements_empty?(_, _, _, [], _, _seen), do: true
+  defp tuple_elements_meets(_elements, [], acc, _seen), do: :lists.reverse(acc)
 
-  defp tuple_elements_empty?(acc_meet, tag, elements, [neg_type | neg_elements], negs, seen) do
+  defp tuple_elements_meets(elements, [neg_type | neg_elements], acc, seen) do
     # Handles the case where {tag, elements} is an open tuple, like {:open, []}
     {ty, elements} =
       case elements do
@@ -5809,19 +5905,38 @@ defmodule Module.Types.Descr do
 
     meet = bare_intersection(ty, neg_type)
 
-    if empty_seen?(meet, seen) do
-      # This negative tuple is disjoint from the current line at this element.
-      tuple_line_empty?(tag, :lists.reverse(acc_meet, [ty | elements]), negs, seen)
-    else
-      diff = bare_difference(ty, neg_type)
+    if empty_seen?(meet, seen),
+      do: :disjoint,
+      else: tuple_elements_meets(elements, neg_elements, [meet | acc], seen)
+  end
 
-      if empty_seen?(diff, seen) do
-        # The element is a subtype of the negative element, so their intersection is ty.
-        tuple_elements_empty?([ty | acc_meet], tag, elements, neg_elements, negs, seen)
-      else
-        tuple_line_empty?(tag, :lists.reverse(acc_meet, [diff | elements]), negs, seen) and
-          tuple_elements_empty?([meet | acc_meet], tag, elements, neg_elements, negs, seen)
+  # Recursively check elements for emptiness
+  defp tuple_elements_empty?(_, _, _, [], _, _, _seen), do: true
+
+  defp tuple_elements_empty?(
+         acc_meet,
+         tag,
+         elements,
+         [neg_type | neg_elements],
+         [meet | meets],
+         negs,
+         seen
+       ) do
+    # Handles the case where {tag, elements} is an open tuple, like {:open, []}
+    {ty, elements} =
+      case elements do
+        [ty | elements] -> {ty, elements}
+        [] -> {term(), []}
       end
+
+    diff = bare_difference(ty, neg_type)
+
+    if empty_seen?(diff, seen) do
+      # The element is a subtype of the negative element, so their intersection is ty.
+      tuple_elements_empty?([ty | acc_meet], tag, elements, neg_elements, meets, negs, seen)
+    else
+      tuple_line_negs_empty?(tag, :lists.reverse(acc_meet, [diff | elements]), negs, seen) and
+        tuple_elements_empty?([meet | acc_meet], tag, elements, neg_elements, meets, negs, seen)
     end
   end
 
@@ -5830,15 +5945,16 @@ defmodule Module.Types.Descr do
   # - Negative tuple: open or closed tuples of size m
   defp tuple_empty_arity?(n, m, tag, elements, neg_tag, negs, seen) do
     # The tuples to consider are all those of size n to m - 1, and if the negative tuple is
-    # closed, we also need to consider tuples of size greater than m + 1.
+    # closed, we also need to consider tuples of size at least m + 1.
     tag == :closed or
       (tuple_empty_sizes?(n, m, elements, negs, seen) and
-         (neg_tag == :open or tuple_line_empty?(:open, tuple_fill(elements, m + 1), negs, seen)))
+         (neg_tag == :open or
+            tuple_line_negs_empty?(:open, tuple_fill(elements, m + 1), negs, seen)))
   end
 
   # Checks the closed tuples of sizes n to m - 1.
   defp tuple_empty_sizes?(n, m, elements, negs, seen) when n < m do
-    tuple_line_empty?(:closed, tuple_fill(elements, n), negs, seen) and
+    tuple_line_negs_empty?(:closed, tuple_fill(elements, n), negs, seen) and
       tuple_empty_sizes?(n + 1, m, elements, negs, seen)
   end
 
@@ -5883,7 +5999,7 @@ defmodule Module.Types.Descr do
   #
   # Invariant:
   # - `acc` holds the prefix we've already forced to *match* the negative tuple,
-  #   stored in reverse order (so we can `Enum.reverse/2` at the end when we emit).
+  #   stored in reverse order (so we can `:lists.reverse/2` at the end when we emit).
   # - `elements` are the yet-unprocessed positive tuple element types.
   # - `neg_elements` are the corresponding negative tuple element types.
   #
@@ -5894,7 +6010,7 @@ defmodule Module.Types.Descr do
   # This yields disjoint branches like:
   #   {t1 /\ not u1, t2, t3, ...} OR {t1 /\ u1, t2 /\ not u2, t3, ...} OR {t1/\u1, t2/\u2, t3/\ not u3, ...} ...
   defp tuple_elim_content(acc, tag, elements, [neg_type | neg_elements]) do
-    # If `elements` is shorter, default to top type `term()` (as in your example).
+    # If `elements` is shorter (an open tuple), default to top type `term()`.
     [ty | rest] =
       case elements do
         [] -> [term()]
@@ -5928,7 +6044,7 @@ defmodule Module.Types.Descr do
   end
 
   # No more negative elements to process: there is no "all-equal" branch to add,
-  # because we're constructing {t} ant not {u}, which must differ somewhere.
+  # because we're constructing {t} and not {u}, which must differ somewhere.
   defp tuple_elim_content(_acc, _tag, _elements, []) do
     []
   end
@@ -5936,7 +6052,7 @@ defmodule Module.Types.Descr do
   # Eliminates negations according to size
   # Example: {integer(), ...} and not {term(), term(), ...} contains {integer()}
   # The tuples to consider are all those of size n to m - 1, and if the negative tuple is
-  # closed, we also need to consider tuples of size greater than m + 1.
+  # closed, we also need to consider tuples of size at least m + 1.
   defp tuple_elim_size(_, _, :closed, _, _), do: []
 
   defp tuple_elim_size(n, m, :open, elements, neg_tag) do
@@ -5973,7 +6089,7 @@ defmodule Module.Types.Descr do
           do: [],
           else: tuple_eliminate_negations(tag, elements, negs)
       end,
-      tuple_bdd_to_dnf([], {:open, []}, [], bdd)
+      bdd_lines_to_dnf(:tuple, [], {:open, []}, [], bdd, %{})
     )
     # We want to avoid each_singleton? from failing,
     # so we remove contiguous duplicates (cheaper than uniq)
@@ -5987,12 +6103,13 @@ defmodule Module.Types.Descr do
   defp tuple_bdd_to_dnf_with_negations(bdd) do
     :lists.foldl(
       fn {tag, elements, negs} = line, acc ->
-        if tuple_line_elements_empty?(elements, %{}) or tuple_line_empty?(tag, elements, negs),
-          do: acc,
-          else: [line | acc]
+        if tuple_line_elements_empty?(elements, %{}) or
+             tuple_line_negs_empty?(tag, elements, negs),
+           do: acc,
+           else: [line | acc]
       end,
       [],
-      tuple_bdd_to_dnf([], {:open, []}, [], bdd)
+      bdd_lines_to_dnf(:tuple, [], {:open, []}, [], bdd, %{})
     )
   end
 
@@ -6112,10 +6229,18 @@ defmodule Module.Types.Descr do
   defp tuple_fetch_static(descr, index) when is_integer(index) do
     case descr do
       :term -> {term(), true}
-      %{tuple: bdd_leaf(tag, elements)} -> tuple_fetch_element(elements, index, tag)
+      %{tuple: bdd_leaf(tag, elements)} -> tuple_fetch_leaf(tag, elements, index)
       %{tuple: bdd} -> tuple_bdd_fetch_static(bdd, index)
       %{} -> {none(), false}
     end
+  end
+
+  # An empty literal, such as one with a none() element, has no elements
+  # to fetch, as done for the lines of tuple_bdd_fetch_static/2.
+  defp tuple_fetch_leaf(tag, elements, index) do
+    if tuple_line_elements_empty?(elements, %{}),
+      do: {none(), false},
+      else: tuple_fetch_element(elements, index, tag)
   end
 
   defp tuple_bdd_fetch_static(bdd, index) do
@@ -6147,20 +6272,28 @@ defmodule Module.Types.Descr do
           acc
 
         {value, bdd} ->
-          negative = tuple_split_negative_pairs(negs, index)
+          # Negatives can only remove values from the element, so if adding
+          # the whole element does not change acc, there is nothing to remove
+          full_descr = opt_union(value, acc_descr)
 
-          value =
+          if full_descr == acc_descr do
+            acc
+          else
+            negative = tuple_split_negative_pairs(negs, index)
+
             if tuple_pair_projection_keeps_full_fst?(negative, bdd) do
-              value
+              {full_descr, acc_optional?}
             else
-              :lists.foldl(
-                fn {field, _}, acc -> opt_union(field, acc) end,
-                none(),
-                tuple_project_negative_pairs(negative, value, bdd)
-              )
-            end
+              descr =
+                :lists.foldl(
+                  fn {field, _}, acc -> opt_union(field, acc) end,
+                  acc_descr,
+                  tuple_project_negative_pairs(negative, value, bdd)
+                )
 
-          {opt_union(value, acc_descr), acc_optional?}
+              {descr, acc_optional?}
+            end
+          end
       end
 
     tuple_bdd_fetch_lines(lines, index, acc)
@@ -6303,23 +6436,25 @@ defmodule Module.Types.Descr do
   end
 
   defp process_tuples_values(bdd) do
-    tuple_bdd_to_dnf_no_negations(bdd)
-    |> Enum.reduce(none(), fn {tag, elements}, acc ->
-      cond do
-        Enum.any?(elements, &empty?/1) -> none()
-        tag == :open -> term()
-        tag == :closed -> Enum.reduce(elements, none(), &opt_union/2)
-      end
-      |> opt_union(acc)
-    end)
+    :lists.foldl(
+      fn {tag, elements}, acc ->
+        cond do
+          :lists.any(&empty?/1, elements) -> none()
+          tag == :open -> term()
+          tag == :closed -> :lists.foldl(&opt_union/2, none(), elements)
+        end
+        |> opt_union(acc)
+      end,
+      none(),
+      tuple_bdd_to_dnf_no_negations(bdd)
+    )
   end
 
   @doc """
   Delete an element from the tuple.
 
-  It returns the same as `tuple_fetch/2`.
+  Returns the new type, `:badindex`, or `:badtuple`.
   """
-  # Same as tuple_delete but checks if the index is out of range.
   def tuple_delete_at(:term, _key), do: :badtuple
 
   def tuple_delete_at({_, _, _} = node, index),
@@ -6414,7 +6549,8 @@ defmodule Module.Types.Descr do
   @doc """
   Insert an element at the tuple.
 
-  It returns the same as `tuple_fetch/2`. Notice, however, the range for indexes is inclusive.
+  Returns the new type, `:badindex`, or `:badtuple`.
+  Notice, however, the range for indexes is inclusive.
   """
   def tuple_insert_at(:term, _key, _type), do: :badtuple
 
@@ -6504,9 +6640,9 @@ defmodule Module.Types.Descr do
           else
             # The bdd carries negations and/or implicit `:bdd_top` positive paths
             # (e.g. from `tuple_difference(open_tuple([]), _) -> bdd_negation`).
-            # `bdd_map` rewrites only explicit leaves, so it would skip the implicit
-            # top (losing the insert) and wrongly transform negated leaves. Expand to
-            # the exact negation-free positive DNF first, then insert into each leaf.
+            # Inserting into its leaves would skip the implicit top (losing the insert)
+            # and wrongly transform negated leaves. Expand to the exact negation-free
+            # positive DNF first, then insert into each leaf.
             :lists.foldl(
               fn {tag, elements}, acc ->
                 tuple_union(tuple_insert_leaf(tag, elements, index, type), acc)
@@ -6536,9 +6672,13 @@ defmodule Module.Types.Descr do
   end
 
   # Inserts `type` at `index` into a single tuple literal. If the tuple is open,
-  # `List.insert_at` needs the tuple filled with `term()` up to `index` first.
-  # Closed tuples of an incorrect size are cancelled before reaching here (the
-  # input is intersected/guarded with `tuple_of_size_at_least`).
+  # it is filled with `term()` up to `index` first.
+  # Closed tuples shorter than `index` are empty after the input is guarded with
+  # `tuple_of_size_at_least` (such as `{none()}`, which has every size), so they
+  # are skipped.
+  defp tuple_insert_leaf(:closed, elements, index, _type) when length(elements) < index,
+    do: :bdd_bot
+
   defp tuple_insert_leaf(tag, elements, index, type) do
     elements =
       if tag == :open and length(elements) < index do
@@ -6551,7 +6691,7 @@ defmodule Module.Types.Descr do
     bdd_leaf_new(tag, before ++ [type | after_index])
   end
 
-  # `bdd_map` rewrites a tuple insert exactly only on a pure positive disjunction
+  # Inserting into the leaves of a BDD is exact only on a pure positive disjunction
   # of leaves (every node keeps its literal on the constrained-top branch with no
   # dual branch). Any dual branch (or implicit `:bdd_top` in negated position)
   # would be transformed incorrectly or skipped.
@@ -6563,7 +6703,7 @@ defmodule Module.Types.Descr do
   @doc """
   Replace an element in the tuple at the given (0-based) index.
 
-  It returns the same as `tuple_fetch/2`.
+  Returns the new type, `:badindex`, or `:badtuple`.
   """
   def tuple_replace_at(descr, index, type) when is_integer(index) and index >= 0 do
     case tuple_delete_at(descr, index) do
@@ -7121,6 +7261,53 @@ defmodule Module.Types.Descr do
 
   defp bdd_open_leaf_intersection(bdd, leaf, _subtype?), do: bdd_intersection(bdd, leaf)
 
+  # Intersects a BDD with a closed leaf (or any list leaf) by pushing the
+  # leaf down the BDD and intersecting it eagerly with the literals it meets.
+  # Unlike open leaves, closed leaves are often disjoint from most literals
+  # (for example, a struct against open maps requiring keys the struct does
+  # not have), so the eager intersection prunes those branches instead of
+  # carrying all literals around in later operations.
+  #
+  # Take B = {a, C, U, D} = (a and C) or U or (not a and D), then:
+  #
+  #     B and leaf = (a and leaf and C) or (U and leaf) or ((D and leaf) and not a)
+  #
+  # When C = :bdd_top, (a and leaf and C) is (a and leaf), which
+  # `intersection` computes eagerly. When C = :bdd_bot, it is empty.
+  # Otherwise, we fall back to bdd_intersection/2.
+  #
+  # `intersection` is the optimized intersection of the given kind, so it
+  # checks for recursive types when intersecting leaves. Since eager
+  # intersections compute new literals, which are not shared with other
+  # types (see bdd_open_leaf_intersection/3), we fall back to
+  # bdd_intersection/2 whenever the leaf is the literal itself.
+  defp bdd_closed_leaf_intersection(bdd_leaf(_, _) = lit, leaf, intersection),
+    do: intersection.(lit, leaf)
+
+  defp bdd_closed_leaf_intersection({_, leaf, _, _, _} = bdd, leaf, _intersection),
+    do: bdd_intersection(bdd, leaf)
+
+  defp bdd_closed_leaf_intersection({_, a, c, u, d}, leaf, intersection)
+       when c in [:bdd_top, :bdd_bot] do
+    result = bdd_closed_leaf_intersection(u, leaf, intersection)
+
+    result =
+      if c == :bdd_top,
+        do: bdd_union(intersection.(a, leaf), result),
+        else: result
+
+    if d == :bdd_bot do
+      result
+    else
+      d
+      |> bdd_closed_leaf_intersection(leaf, intersection)
+      |> bdd_difference(a)
+      |> bdd_union(result)
+    end
+  end
+
+  defp bdd_closed_leaf_intersection(bdd, leaf, _intersection), do: bdd_intersection(bdd, leaf)
+
   # {lit, c, u, d} = (lit and c) or u or (not lit and d),
   # so its negation is ((lit and not c) or (not lit and not d)) and not u.
   def bdd_negation(:bdd_top), do: :bdd_bot
@@ -7165,22 +7352,6 @@ defmodule Module.Types.Descr do
     end
   end
 
-  defp bdd_map(bdd, fun) do
-    case bdd do
-      :bdd_bot ->
-        :bdd_bot
-
-      :bdd_top ->
-        :bdd_top
-
-      bdd_leaf(_, _) = leaf ->
-        fun.(leaf)
-
-      {_, leaf, left, union, right} ->
-        bdd_node_new(fun.(leaf), bdd_map(left, fun), bdd_map(union, fun), bdd_map(right, fun))
-    end
-  end
-
   defp bdd_reduce(bdd, acc, fun) do
     case bdd do
       :bdd_bot ->
@@ -7219,27 +7390,155 @@ defmodule Module.Types.Descr do
     )
   end
 
-  defp non_disjoint_intersection?(left, right) do
+  defp non_disjoint_intersection?(left, right, seen \\ %{}) do
     # Erlang maps:intersect_with/3 has to preserve the order in combiner.
     # We don't care about the order, so we have a faster implementation.
     if map_size(left) > map_size(right) do
-      iterator_non_disjoint_intersection?(:maps.next(:maps.iterator(right)), left)
+      iterator_non_disjoint_intersection?(:maps.next(:maps.iterator(right)), left, seen)
     else
-      iterator_non_disjoint_intersection?(:maps.next(:maps.iterator(left)), right)
+      iterator_non_disjoint_intersection?(:maps.next(:maps.iterator(left)), right, seen)
     end
   end
 
-  defp iterator_non_disjoint_intersection?({key, v1, iterator}, map) do
+  # Maps, tuples, and lists are checked lazily, see bdd_disjoint?/4.
+  defp iterator_non_disjoint_intersection?({key, v1, iterator}, map, seen)
+       when key in [:map, :tuple, :list] do
+    case map do
+      %{^key => v2} ->
+        not bdd_disjoint?(key, v1, v2, seen) or
+          iterator_non_disjoint_intersection?(:maps.next(iterator), map, seen)
+
+      %{} ->
+        iterator_non_disjoint_intersection?(:maps.next(iterator), map, seen)
+    end
+  end
+
+  defp iterator_non_disjoint_intersection?({key, v1, iterator}, map, seen) do
     with %{^key => v2} <- map,
          value when value not in @empty_intersection <- bare_intersection(key, v1, v2),
-         false <- empty_key?(key, value) do
+         false <- empty_key?(key, value, seen) do
       true
     else
-      _ -> iterator_non_disjoint_intersection?(:maps.next(iterator), map)
+      _ -> iterator_non_disjoint_intersection?(:maps.next(iterator), map, seen)
     end
   end
 
-  defp iterator_non_disjoint_intersection?(:none, _map), do: false
+  defp iterator_non_disjoint_intersection?(:none, _map, _seen), do: false
+
+  # Checks if the intersection of two BDDs of the given kind is empty
+  # without computing it. We walk the lines of the first BDD, accumulating
+  # its positives and negatives, and then check the lines of the second BDD
+  # starting from them, stopping as soon as a non-empty line is found.
+  defp bdd_disjoint?(_kind, :bdd_bot, _bdd2, _seen), do: true
+  defp bdd_disjoint?(_kind, _bdd1, :bdd_bot, _seen), do: true
+  defp bdd_disjoint?(kind, bdd, bdd, seen), do: empty_key?(kind, bdd, seen)
+
+  defp bdd_disjoint?(kind, bdd1, bdd2, seen) do
+    key = [{:disjoint, kind}, bdd1 | bdd2]
+
+    if :erlang.is_map_key(key, seen) do
+      true
+    else
+      seen = Map.put(seen, key, true)
+      bdd_lines_empty?(kind, bdd_line_top(kind), [], bdd1, bdd2, seen)
+    end
+  end
+
+  # Checks if all lines of a BDD of the given kind are empty, stopping as
+  # soon as it finds a non-empty one, where `seen` tracks recursive types.
+  defp bdd_empty?(kind, bdd, seen) do
+    key = empty_bdd_seen_key(kind, bdd)
+
+    if :erlang.is_map_key(key, seen) do
+      true
+    else
+      seen = Map.put(seen, key, true)
+      bdd_lines_empty?(kind, bdd_line_top(kind), [], bdd, :bdd_top, seen)
+    end
+  end
+
+  # Walks the lines of the BDD starting from the given positive and negatives.
+  # Positive literals are intersected as we traverse the BDD, so we can discard
+  # whole subtrees as soon as their positives are disjoint. Once a line reaches
+  # the top, it continues into `next`, which allows us to check the lines of
+  # the intersection of two BDDs without computing it.
+  defp bdd_lines_empty?(_kind, _pos, _negs, :bdd_bot, _next, _seen), do: true
+
+  defp bdd_lines_empty?(kind, pos, negs, :bdd_top, :bdd_top, seen),
+    do: bdd_line_empty?(kind, pos, negs, seen)
+
+  defp bdd_lines_empty?(kind, pos, negs, :bdd_top, next, seen),
+    do: bdd_lines_empty?(kind, pos, negs, next, :bdd_top, seen)
+
+  defp bdd_lines_empty?(kind, pos, negs, bdd_leaf(_, _) = lit, next, seen) do
+    case bdd_line_intersection(kind, pos, lit, seen) do
+      :empty -> true
+      pos -> bdd_lines_empty?(kind, pos, negs, :bdd_top, next, seen)
+    end
+  end
+
+  defp bdd_lines_empty?(kind, pos, negs, {_, lit, c, u, d}, next, seen) do
+    bdd_lines_empty?(kind, pos, [lit | negs], d, next, seen) and
+      case bdd_line_intersection(kind, pos, lit, seen) do
+        :empty -> true
+        pos -> bdd_lines_empty?(kind, pos, negs, c, next, seen)
+      end and
+      bdd_lines_empty?(kind, pos, negs, u, next, seen)
+  end
+
+  # Converts a BDD of the given kind to DNF lines with the intersection of
+  # their positive literals, discarding whole subtrees as soon as their
+  # positives are disjoint.
+  defp bdd_lines_to_dnf(_kind, acc, _pos, _negs, :bdd_bot, _seen), do: acc
+
+  defp bdd_lines_to_dnf(_kind, acc, {tag, args}, negs, :bdd_top, _seen),
+    do: [{tag, args, negs} | acc]
+
+  defp bdd_lines_to_dnf(kind, acc, pos, negs, bdd_leaf(_, _) = lit, seen) do
+    case bdd_line_intersection(kind, pos, lit, seen) do
+      :empty -> acc
+      {tag, args} -> [{tag, args, negs} | acc]
+    end
+  end
+
+  defp bdd_lines_to_dnf(kind, acc, pos, negs, {_, lit, c, u, d}, seen) do
+    acc = bdd_lines_to_dnf(kind, acc, pos, negs, u, seen)
+
+    acc =
+      case bdd_line_intersection(kind, pos, lit, seen) do
+        :empty -> acc
+        pos -> bdd_lines_to_dnf(kind, acc, pos, negs, c, seen)
+      end
+
+    bdd_lines_to_dnf(kind, acc, pos, [lit | negs], d, seen)
+  end
+
+  defp bdd_line_empty?(:map, {tag, fields}, negs, seen),
+    do: map_line_empty?(tag, fields, negs, seen)
+
+  defp bdd_line_empty?(:tuple, {tag, elements}, negs, seen),
+    do: tuple_line_empty?(tag, elements, negs, seen)
+
+  defp bdd_line_empty?(:list, {list, last}, negs, seen),
+    do: list_line_empty?(list, last, negs, seen)
+
+  defp bdd_line_top(:map), do: {:open, []}
+  defp bdd_line_top(:tuple), do: {:open, []}
+  defp bdd_line_top(:list), do: {:term, :term}
+
+  defp bdd_line_intersection(:map, pos, lit, seen), do: map_line_intersection(pos, lit, seen)
+  defp bdd_line_intersection(:tuple, pos, lit, seen), do: tuple_line_intersection(pos, lit, seen)
+  defp bdd_line_intersection(:list, pos, lit, seen), do: list_line_intersection(pos, lit, seen)
+
+  # Checks if two static types are disjoint during emptiness checks.
+  # Recursive and gradual types fall back to checking the intersection.
+  defp disjoint_seen?(left, right, seen)
+       when is_map(left) and is_map(right) and
+              not is_map_key(left, :dynamic) and not is_map_key(right, :dynamic) do
+    not non_disjoint_intersection?(left, right, seen)
+  end
+
+  defp disjoint_seen?(left, right, seen), do: empty_seen?(bare_intersection(left, right), seen)
 
   defp non_empty_map_or([head | tail], fun) do
     Enum.reduce(tail, fun.(head), &{:or, [], [&2, fun.(&1)]})
@@ -7386,6 +7685,12 @@ defmodule Module.Types.Descr do
     end
   end
 
+  defp opt_list_intersection(bdd_leaf(_, _) = leaf, {_, _, _, _, _} = bdd, seen),
+    do: bdd_closed_leaf_intersection(bdd, leaf, &opt_list_intersection(&1, &2, seen))
+
+  defp opt_list_intersection({_, _, _, _, _} = bdd, bdd_leaf(_, _) = leaf, seen),
+    do: bdd_closed_leaf_intersection(bdd, leaf, &opt_list_intersection(&1, &2, seen))
+
   defp opt_list_intersection(bdd1, bdd2, _seen), do: list_intersection(bdd1, bdd2)
 
   defp opt_list_leaf_intersection(bdd_leaf(list1, last1), bdd_leaf(list2, last2), seen) do
@@ -7403,15 +7708,11 @@ defmodule Module.Types.Descr do
   defp opt_list_difference(bdd_leaf(_, _) = leaf, leaf, _seen), do: :bdd_bot
   defp opt_list_difference(bdd_leaf(:term, :term), bdd2, _seen), do: bdd_negation(bdd2)
 
-  # Computes the difference between two BDD (Binary Decision Diagram) list types.
-  # It progressively subtracts each type in bdd2 from all types in bdd1.
-  # The algorithm handles three cases:
-  # 1. Disjoint types: keeps the original type from bdd1
-  # 2. Subtype relationship:
-  #    a) If bdd2 type is a supertype, keeps only the negations
-  #    b) If only the last type differs, subtracts it
-  # 3. Base case: adds bdd2 type to negations of bdd1 type
-  # The result may be larger than the initial bdd1, which is maintained in the accumulator.
+  # Computes the difference between two list leaves:
+  # 1. If the list type of bdd1 is not a subtype of the one of bdd2,
+  #    falls back to the BDD difference
+  # 2. If the last type of bdd1 is also a subtype, the difference is empty
+  # 3. Otherwise, only the last type differs, so we subtract it
   defp opt_list_difference(bdd_leaf(list1, last1) = bdd1, bdd_leaf(list2, last2) = bdd2, seen) do
     cond do
       not subtype?(list1, list2) ->
@@ -7652,6 +7953,14 @@ defmodule Module.Types.Descr do
 
   defp opt_map_intersection({_, _, _, _, _} = bdd, bdd_leaf(:open, _) = leaf, _seen),
     do: bdd_open_leaf_intersection(bdd, leaf, &map_closed_subtype_of_open?/2)
+
+  # Closed maps, such as structs, are pushed down the BDD and intersected
+  # eagerly, which discards the literals they are disjoint with.
+  defp opt_map_intersection(bdd_leaf(:closed, _) = leaf, {_, _, _, _, _} = bdd, seen),
+    do: bdd_closed_leaf_intersection(bdd, leaf, &opt_map_intersection(&1, &2, seen))
+
+  defp opt_map_intersection({_, _, _, _, _} = bdd, bdd_leaf(:closed, _) = leaf, seen),
+    do: bdd_closed_leaf_intersection(bdd, leaf, &opt_map_intersection(&1, &2, seen))
 
   defp opt_map_intersection(bdd1, bdd2, _seen), do: map_intersection(bdd1, bdd2)
 
@@ -8068,6 +8377,12 @@ defmodule Module.Types.Descr do
 
   defp opt_tuple_intersection({_, _, _, _, _} = bdd, bdd_leaf(:open, _) = leaf, _seen),
     do: bdd_open_leaf_intersection(bdd, leaf, &tuple_closed_subtype_of_open?/2)
+
+  defp opt_tuple_intersection(bdd_leaf(:closed, _) = leaf, {_, _, _, _, _} = bdd, seen),
+    do: bdd_closed_leaf_intersection(bdd, leaf, &opt_tuple_intersection(&1, &2, seen))
+
+  defp opt_tuple_intersection({_, _, _, _, _} = bdd, bdd_leaf(:closed, _) = leaf, seen),
+    do: bdd_closed_leaf_intersection(bdd, leaf, &opt_tuple_intersection(&1, &2, seen))
 
   defp opt_tuple_intersection(bdd1, bdd2, _seen), do: tuple_intersection(bdd1, bdd2)
 

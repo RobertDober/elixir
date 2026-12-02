@@ -2485,12 +2485,13 @@ defmodule Kernel do
   Creates and updates a struct.
 
   The `struct` argument may be an atom (which defines `defstruct`)
-  or a `struct` itself. The second argument is any `Enumerable` that
-  emits two-element tuples (key-value pairs) during enumeration.
+  or a `struct` itself. The second argument is a keyword list or a
+  map (which is not a struct) of fields. Passing any other enumerable
+  is deprecated.
 
-  Keys in the `Enumerable` that don't exist in the struct are automatically
+  Keys in the fields that don't exist in the struct are automatically
   discarded. Note that keys must be atoms, as only atoms are allowed when
-  defining a struct. If there are duplicate keys in the `Enumerable`, the last
+  defining a struct. If there are duplicate keys in the list, the last
   entry will be taken (same behavior as `Map.new/1`).
 
   This function is useful for dynamically creating and updating structs, as
@@ -2522,18 +2523,34 @@ defmodule Kernel do
       #=> %User{name: "john"}
 
   """
-  @spec struct(module | struct, Enumerable.t()) :: struct
-  def struct(struct, fields \\ []) do
-    struct(struct, fields, fn
-      {:__struct__, _val}, acc ->
-        acc
+  @spec struct(module | struct, keyword() | map()) :: struct
+  def struct(struct, fields \\ [])
 
-      {key, val}, acc ->
-        case acc do
-          %{^key => _} -> %{acc | key => val}
-          _ -> acc
-        end
-    end)
+  def struct(struct, []) when is_atom(struct) do
+    validate_struct!(struct.__struct__(), struct, 0)
+  end
+
+  def struct(struct, fields) when is_atom(struct) do
+    struct(validate_struct!(struct.__struct__(), struct, 0), fields)
+  end
+
+  def struct(%_{} = struct, fields) do
+    fields = fields_to_list(fields, :struct)
+
+    :lists.foldl(
+      fn
+        {:__struct__, _val}, acc ->
+          acc
+
+        {key, val}, acc ->
+          case acc do
+            %{^key => _} -> %{acc | key => val}
+            _ -> acc
+          end
+      end,
+      struct,
+      fields
+    )
   end
 
   @doc """
@@ -2553,37 +2570,46 @@ defmodule Kernel do
       function will check if every given key-value belongs to the struct.
 
   """
-  @spec struct!(module | struct, Enumerable.t()) :: struct
+  @spec struct!(module | struct, keyword() | map()) :: struct
   def struct!(struct, fields \\ [])
 
   def struct!(struct, fields) when is_atom(struct) do
-    validate_struct!(struct.__struct__(fields), struct, 1)
+    validate_struct!(struct.__struct__(fields_to_list(fields, :struct!)), struct, 1)
   end
 
   def struct!(struct, fields) when is_map(struct) do
-    struct(struct, fields, fn
-      {:__struct__, _}, acc ->
-        acc
+    fields = fields_to_list(fields, :struct!)
 
-      {key, val}, acc ->
-        Map.replace!(acc, key, val)
-    end)
+    :lists.foldl(
+      fn
+        {:__struct__, _}, acc ->
+          acc
+
+        {key, val}, acc ->
+          Map.replace!(acc, key, val)
+      end,
+      struct,
+      fields
+    )
   end
 
-  defp struct(struct, [], _fun) when is_atom(struct) do
-    validate_struct!(struct.__struct__(), struct, 0)
-  end
+  defp fields_to_list(fields, _fun) when is_list(fields), do: fields
+  defp fields_to_list(%{__struct__: _} = fields, fun), do: deprecated_fields_to_list(fields, fun)
+  defp fields_to_list(%{} = fields, _fun), do: :maps.to_list(fields)
+  defp fields_to_list(fields, fun), do: deprecated_fields_to_list(fields, fun)
 
-  defp struct(struct, fields, fun) when is_atom(struct) do
-    struct(validate_struct!(struct.__struct__(), struct, 0), fields, fun)
-  end
+  # TODO: Remove me on v2.0
+  defp deprecated_fields_to_list(fields, fun) do
+    IO.warn_once(
+      {__MODULE__, fun},
+      fn ->
+        "passing an enumerable other than a keyword list or a map as fields to #{fun}/2 " <>
+          "is deprecated, please pass a keyword list instead (for example, using Enum.to_list/1)"
+      end,
+      _stacktrace_drop_levels = 4
+    )
 
-  defp struct(%_{} = struct, [], _fun) do
-    struct
-  end
-
-  defp struct(%_{} = struct, fields, fun) do
-    Enum.reduce(fields, struct, fun)
+    Enum.to_list(fields)
   end
 
   defp validate_struct!(%{__struct__: module} = struct, module, _arity) do
@@ -3008,6 +3034,9 @@ defmodule Kernel do
     * `:pop`, which implies that the current value under `key`
       should be removed from the structure and returned.
 
+    * `:skip`, which implies that the current value under `key`
+      should be returned and the structure left unchanged.
+
   This function uses the `Access` module to traverse the structures
   according to the given `keys`, unless the `key` is a function,
   which is detailed in a later section.
@@ -3065,7 +3094,7 @@ defmodule Kernel do
   @spec get_and_update_in(
           structure,
           keys,
-          (term | nil -> {current_value, new_value} | :pop)
+          (term | nil -> {current_value, new_value} | :pop | :skip)
         ) :: {current_value, new_structure :: structure}
         when structure: Access.t(),
              keys: nonempty_list(term),
@@ -3099,27 +3128,27 @@ defmodule Kernel do
       iex> pop_in(users, ["john", :age])
       {27, %{"john" => %{}, "meg" => %{age: 23}}}
 
-  In case any entry returns `nil`, its key will be removed
-  and the deletion will be considered a success.
+  In case any entry along the path is `nil` or missing, nothing
+  is popped and the data is returned unchanged.
 
-      iex> users = %{"john" => %{age: 27}, "meg" => %{age: 23}}
+      iex> users = %{"john" => %{age: 27}, "meg" => nil}
       iex> pop_in(users, ["jane", :age])
-      {nil, %{"john" => %{age: 27}, "meg" => %{age: 23}}}
+      {nil, %{"john" => %{age: 27}, "meg" => nil}}
+      iex> pop_in(users, ["meg", :age])
+      {nil, %{"john" => %{age: 27}, "meg" => nil}}
 
   """
   @spec pop_in(data, nonempty_list(Access.get_and_update_fun(term, data) | term)) :: {term, data}
         when data: Access.container()
   def pop_in(data, keys)
 
-  def pop_in(nil, [key | _]) do
-    raise ArgumentError, "could not pop key #{inspect(key)} on a nil value"
-  end
+  def pop_in(nil, [_ | _]), do: {nil, nil}
 
   def pop_in(data, [_ | _] = keys) do
     pop_in_data(data, keys)
   end
 
-  defp pop_in_data(nil, [_ | _]), do: :pop
+  defp pop_in_data(nil, [_ | _]), do: :skip
 
   defp pop_in_data(data, [fun]) when is_function(fun),
     do: fun.(:get_and_update, data, fn _ -> :pop end)
@@ -3259,12 +3288,12 @@ defmodule Kernel do
       iex> pop_in(users.john[:age])
       {27, %{john: %{}, meg: %{age: 23}}}
 
-  In case any entry returns `nil`, its key will be removed
-  and the deletion will be considered a success.
+  In case any entry along the path is `nil` or missing, nothing
+  is popped and the data is returned unchanged.
   """
   defmacro pop_in(path) do
     {[h | t], _} = unnest(path, [], true, "pop_in/1")
-    nest_pop_in(:map, h, t)
+    nest_pop_in({nil, nil}, h, t)
   end
 
   @doc """
@@ -3342,7 +3371,7 @@ defmodule Kernel do
   followed by one or more:
 
     * `foo[bar]` - accesses the key `bar` in `foo`; in case `foo` is nil,
-      `nil` is returned
+      an error is raised
 
     * `foo.bar` - accesses a map/struct field; in case the field is not
       present, an error is raised
@@ -3402,18 +3431,9 @@ defmodule Kernel do
     end
   end
 
-  defp nest_pop_in(kind, list) do
+  defp nest_pop_in(list) do
     quote do
-      fn x -> unquote(nest_pop_in(kind, quote(do: x), list)) end
-    end
-  end
-
-  defp nest_pop_in(:map, h, [{:access, key}]) do
-    quote generated: true do
-      case unquote(h) do
-        nil -> {nil, nil}
-        h -> Access.pop(h, unquote(key))
-      end
+      fn x -> unquote(nest_pop_in(:skip, quote(do: x), list)) end
     end
   end
 
@@ -3425,22 +3445,25 @@ defmodule Kernel do
 
   defp nest_pop_in(_, h, [{:map, key} | t]) do
     quote do
-      Map.get_and_update!(unquote(h), unquote(key), unquote(nest_pop_in(:map, t)))
+      Map.get_and_update!(unquote(h), unquote(key), unquote(nest_pop_in(t)))
     end
   end
 
-  defp nest_pop_in(_, h, [{:access, key}]) do
+  defp nest_pop_in(on_nil, h, [{:access, key}]) do
     quote generated: true do
       case unquote(h) do
-        nil -> :pop
+        nil -> unquote(on_nil)
         h -> Access.pop(h, unquote(key))
       end
     end
   end
 
-  defp nest_pop_in(_, h, [{:access, key} | t]) do
-    quote do
-      Access.get_and_update(unquote(h), unquote(key), unquote(nest_pop_in(:access, t)))
+  defp nest_pop_in(on_nil, h, [{:access, key} | t]) do
+    quote generated: true do
+      case unquote(h) do
+        nil -> unquote(on_nil)
+        h -> Access.get_and_update(h, unquote(key), unquote(nest_pop_in(t)))
+      end
     end
   end
 
@@ -4092,8 +4115,6 @@ defmodule Kernel do
       "Math still works"
 
   """
-  # TODO: Deprecate this on Elixir v1.22.
-  @doc deprecated: "Use if/2 instead"
   defmacro unless(condition, clauses) do
     build_unless(condition, clauses)
   end
@@ -4128,6 +4149,9 @@ defmodule Kernel do
   and right lists don't match, destructuring simply stops
   instead of raising an error.
 
+  An explicit tail in the left-hand list, such as `[head | tail]`, raises
+  an `ArgumentError` at compile time.
+
   ## Examples
 
       iex> destructure([x, y, z], [1, 2, 3, 4, 5])
@@ -4142,8 +4166,7 @@ defmodule Kernel do
       iex> {x, y, z}
       {1, nil, nil}
 
-  The left-hand side supports any expression you would use
-  on the left-hand side of a match:
+  Each element of the left-hand list can be any pattern:
 
       iex> x = 1
       iex> destructure([^x, y, z], [1, 2, 3])
@@ -4155,6 +4178,14 @@ defmodule Kernel do
   do).
   """
   defmacro destructure(left, right) when is_list(left) do
+    case :lists.reverse(left) do
+      [{:|, _, [_, _]} | _] ->
+        raise ArgumentError, "destructure/2 does not support a tail in the left-hand list"
+
+      _ ->
+        :ok
+    end
+
     quote do
       unquote(left) = Kernel.Utils.destructure(unquote(right), unquote(length(left)))
     end
@@ -4709,7 +4740,7 @@ defmodule Kernel do
       [head | tail] = list ->
         case in_body? do
           false -> in_list(left, head, tail, expand, list)
-          true -> quote(do: :lists.member(unquote(left), unquote(right)))
+          true -> quote(do: :lists.member(unquote(left), unquote(list)))
         end
 
       %{} = right ->
@@ -4718,7 +4749,9 @@ defmodule Kernel do
       right ->
         case range_fields(right) do
           [first: first, last: last, step: step] ->
-            in_var(in_body?, left, &in_range(&1, expand.(first), expand.(last), expand.(step)))
+            in_var(in_body?, left, fn left ->
+              in_range(left, expand.(first), expand.(last), expand.(step), in_body?)
+            end)
 
           _ when in_body? ->
             quote(do: Elixir.Enum.__in__(unquote(left), unquote(right)))
@@ -4756,16 +4789,32 @@ defmodule Kernel do
     end
   end
 
-  defp in_range(left, first, last, step)
+  defp in_range(left, first, last, step, _in_body?)
        when is_integer(first) and is_integer(last) and is_integer(step) do
     in_range_literal(left, first, last, step)
   end
 
-  defp in_range(left, first, last, step) do
+  defp in_range(left, first, last, step, in_body?) do
+    integer_left = generated_is_integer(left)
+    integer_first = generated_is_integer(first)
+    integer_last = generated_is_integer(last)
+
+    checks =
+      if in_body? do
+        quote do
+          unquote(integer_left) and unquote(integer_first) and unquote(integer_last)
+        end
+      else
+        quote generated: true do
+          ((unquote(integer_first) and unquote(integer_last) and
+              unquote(generated_is_integer(step)) and unquote(step) !== 0) or :fail) and
+            unquote(integer_left)
+        end
+      end
+
     quoted =
       quote do
-        unquote(generated_is_integer(left)) and unquote(generated_is_integer(first)) and
-          unquote(generated_is_integer(last)) and
+        unquote(checks) and
           ((:erlang.>(unquote(step), 0) and
               unquote(increasing_compare(left, first, last))) or
              (:erlang.<(unquote(step), 0) and
@@ -5152,8 +5201,12 @@ defmodule Kernel do
 
   ## Reserved module names
 
-  If you attempt to define a module that already exists, you will get a
-  warning saying that a module has been redefined.
+  If you attempt to define a module that is currently being defined,
+  it will raise. If you define a module that is already loaded, you
+  will get a warning saying that a module has been redefined.
+  Furthermore, the compiler will warn when the same module is defined
+  more than once within the same compilation, such as in `mix compile`
+  or `elixirc`.
 
   There are some modules that Elixir does not currently implement but it
   may implement in the future. Those modules are reserved and defining
@@ -5255,14 +5308,20 @@ defmodule Kernel do
   defp alias_defmodule({:__aliases__, _, _}, module, %{module: nil}), do: {module, module, []}
 
   # defmodule Alias nested
-  defp alias_defmodule({:__aliases__, _, [h | t]}, _module, env) when is_atom(h) do
-    module = :elixir_aliases.concat([env.module, h])
-    alias = String.to_unsafe_atom("Elixir." <> Atom.to_string(h))
-    opts = [as: alias, warn: false]
+  defp alias_defmodule({:__aliases__, _, [h | t]}, module, env) when is_atom(h) do
+    case Atom.to_string(h) do
+      "Elixir." <> _ ->
+        {module, module, []}
 
-    case t do
-      [] -> {module, module, opts}
-      _ -> {String.to_unsafe_atom(Enum.join([module | t], ".")), module, opts}
+      head ->
+        module = :elixir_aliases.concat([env.module, h])
+        alias = String.to_unsafe_atom("Elixir." <> head)
+        opts = [as: alias, warn: false]
+
+        case t do
+          [] -> {module, module, opts}
+          _ -> {String.to_unsafe_atom(Enum.join([module | t], ".")), module, opts}
+        end
     end
   end
 
@@ -5729,7 +5788,7 @@ defmodule Kernel do
       Elixir.Kernel.@(impl(true))
 
       def exception(args) when Kernel.is_list(args) do
-        struct!(__MODULE__, args)
+        __struct__(args)
       end
 
       defoverridable exception: 1

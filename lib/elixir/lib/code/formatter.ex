@@ -191,7 +191,6 @@ defmodule Code.Formatter do
     migrate_bitstring_modifiers = Keyword.get(opts, :migrate_bitstring_modifiers, migrate)
     migrate_call_parens_on_pipe = Keyword.get(opts, :migrate_call_parens_on_pipe, migrate)
     migrate_charlists_as_sigils = Keyword.get(opts, :migrate_charlists_as_sigils, migrate)
-    migrate_unless = Keyword.get(opts, :migrate_unless, migrate)
     syntax_colors = Keyword.get(opts, :syntax_colors, [])
 
     sigils =
@@ -219,7 +218,6 @@ defmodule Code.Formatter do
       migrate_bitstring_modifiers: migrate_bitstring_modifiers,
       migrate_call_parens_on_pipe: migrate_call_parens_on_pipe,
       migrate_charlists_as_sigils: migrate_charlists_as_sigils,
-      migrate_unless: migrate_unless,
       inspect_opts: %Inspect.Opts{syntax_colors: syntax_colors}
     }
   end
@@ -574,52 +572,6 @@ defmodule Code.Formatter do
     quoted_to_algebra(ast, context, %{state | migrate_call_parens_on_pipe: false})
   end
 
-  defp quoted_to_algebra_without_comments(
-         {atom, _, [{:unless, _, _}, _]} = ast,
-         context,
-         %{migrate_unless: true} = state
-       )
-       when atom in [:defmacro, :defmacrop] do
-    quoted_to_algebra(ast, context, %{state | migrate_unless: false})
-  end
-
-  # rewrite unless as if!
-  defp quoted_to_algebra_without_comments(
-         {:unless, meta, [condition, block]},
-         context,
-         %{migrate_unless: true} = state
-       ) do
-    quoted_to_algebra({:if, meta, [negate_condition(condition), block]}, context, state)
-  end
-
-  # a |> b() |> unless(...) => a |> b() |> Kernel.!() |> unless(...)
-  defp quoted_to_algebra_without_comments(
-         {:|>, meta1, [{:|>, _, _} = condition, {:unless, meta2, [block]}]},
-         context,
-         %{migrate_unless: true} = state
-       ) do
-    negated_condition = {:|>, [], [condition, {{:., [], [Kernel, :!]}, [closing: []], []}]}
-
-    quoted_to_algebra(
-      {:|>, meta1, [negated_condition, {:if, meta2, [block]}]},
-      context,
-      state
-    )
-  end
-
-  # condition |> unless(...) => negated(condition) |> unless(...)
-  defp quoted_to_algebra_without_comments(
-         {:|>, meta1, [condition, {:unless, meta2, [block]}]},
-         context,
-         %{migrate_unless: true} = state
-       ) do
-    quoted_to_algebra(
-      {:|>, meta1, [negate_condition(condition), {:if, meta2, [block]}]},
-      context,
-      state
-    )
-  end
-
   # ..
   defp quoted_to_algebra_without_comments({:.., _meta, []}, context, state) do
     if context in [:no_parens_arg, :no_parens_one_arg] do
@@ -772,16 +724,16 @@ defmodule Code.Formatter do
 
   ## Operators
 
-  defp maybe_unary_op_to_algebra(fun, meta, args, context, state) do
+  defp maybe_unary_op_to_algebra(fun, _meta, args, context, state) do
     with [arg] <- args,
          {_, _} <- Code.Identifier.unary_op(fun) do
-      unary_op_to_algebra(fun, meta, arg, context, state)
+      unary_op_to_algebra(fun, arg, context, state)
     else
       _ -> :error
     end
   end
 
-  defp unary_op_to_algebra(op, _meta, arg, context, state) do
+  defp unary_op_to_algebra(op, arg, context, state) do
     {doc, state} = quoted_to_algebra(arg, force_many_args_or_operand(context, :operand), state)
 
     # not and ! are nestable, all others are not.
@@ -932,7 +884,7 @@ defmodule Code.Formatter do
   # (! left) in right
   # (not left) in right
   defp binary_operand_to_algebra(
-         {:__block__, _, [{op, meta, [arg]}]},
+         {:__block__, _, [{op, _meta, [arg]}]},
          context,
          state,
          :in,
@@ -941,7 +893,7 @@ defmodule Code.Formatter do
          _nesting
        )
        when op in [:not, :!] do
-    {doc, state} = unary_op_to_algebra(op, meta, arg, context, state)
+    {doc, state} = unary_op_to_algebra(op, arg, context, state)
     {wrap_in_parens(doc), state}
   end
 
@@ -1075,7 +1027,7 @@ defmodule Code.Formatter do
 
   # @foo bar
   # @foo(bar)
-  defp module_attribute_to_algebra(meta, {name, call_meta, [_] = args} = expr, context, state)
+  defp module_attribute_to_algebra(_meta, {name, call_meta, [_] = args} = expr, context, state)
        when is_atom(name) and name not in [:__block__, :__aliases__] do
     if Macro.classify_atom(name) == :identifier do
       {{call_doc, state}, wrap_in_parens?} =
@@ -1089,14 +1041,14 @@ defmodule Code.Formatter do
       doc = if wrap_in_parens?, do: wrap_in_parens(doc), else: doc
       {doc, state}
     else
-      unary_op_to_algebra(:@, meta, expr, context, state)
+      unary_op_to_algebra(:@, expr, context, state)
     end
   end
 
   # @foo
   # @(foo.bar())
-  defp module_attribute_to_algebra(meta, quoted, context, state) do
-    unary_op_to_algebra(:@, meta, quoted, context, state)
+  defp module_attribute_to_algebra(_meta, quoted, context, state) do
+    unary_op_to_algebra(:@, quoted, context, state)
   end
 
   ## Capture operator
@@ -1314,7 +1266,7 @@ defmodule Code.Formatter do
       if left != [] and keyword? and no_generators? do
         join = if force_args?(left) or many_eol?, do: :line, else: :break
 
-        {left_doc, left_join, state} =
+        {left_doc, _join, state} =
           args_to_algebra_with_comments(
             left,
             Keyword.drop(meta, [:closing, :trailing_comments]),
@@ -1325,12 +1277,7 @@ defmodule Code.Formatter do
             to_algebra_fun
           )
 
-        # If comments forced the leading arguments into separate lines,
-        # the keyword list must also go into its own line
-        join =
-          if left_join == :line or force_args?(right) or force_args?(args) or many_eol?,
-            do: :line,
-            else: :break
+        join = if force_args?(right) or force_args?(args) or many_eol?, do: :line, else: :break
 
         {right_doc, _join, state} =
           args_to_algebra_with_comments(right, meta, false, :none, join, state, to_algebra_fun)
@@ -2687,47 +2634,5 @@ defmodule Code.Formatter do
 
   defp has_double_quote?(chunk) do
     is_binary(chunk) and chunk =~ @double_quote
-  end
-
-  # Migration rewrites
-
-  @bool_operators [
-    :>,
-    :>=,
-    :<,
-    :<=,
-    :in
-  ]
-  @guards [
-    :is_atom,
-    :is_boolean,
-    :is_nil,
-    :is_number,
-    :is_integer,
-    :is_float,
-    :is_binary,
-    :is_map,
-    :is_struct,
-    :is_non_struct_map,
-    :is_exception,
-    :is_list,
-    :is_tuple,
-    :is_function,
-    :is_reference,
-    :is_pid,
-    :is_port
-  ]
-
-  defp negate_condition(condition) do
-    case condition do
-      {neg, _, [condition]} when neg in [:!, :not] -> condition
-      {op, _, [_, _]} when op in @bool_operators -> {:not, [], [condition]}
-      {guard, _, [_ | _]} when guard in @guards -> {:not, [], [condition]}
-      {:==, meta, [left, right]} -> {:!=, meta, [left, right]}
-      {:===, meta, [left, right]} -> {:!==, meta, [left, right]}
-      {:!=, meta, [left, right]} -> {:==, meta, [left, right]}
-      {:!==, meta, [left, right]} -> {:===, meta, [left, right]}
-      _ -> {:!, [], [condition]}
-    end
   end
 end

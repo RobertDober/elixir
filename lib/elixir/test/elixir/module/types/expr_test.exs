@@ -258,6 +258,17 @@ defmodule Module.Types.ExprTest do
              """
     end
 
+    test "reports error from pattern that will never match with guards" do
+      assert typeerror!(fn
+               x, "ab" = 256 when x > 1 -> x
+               _, _ -> :other
+             end) == ~l"""
+             the following pattern will never match:
+
+                 "ab" = 256
+             """
+    end
+
     test "bad function" do
       assert typeerror!([%x{}, a1, a2], x.(a1, a2)) == ~l"""
              expected a 2-arity function on function call:
@@ -285,6 +296,100 @@ defmodule Module.Types.ExprTest do
              but got function with arity 1:
 
                  (binary() -> integer())
+             """
+
+      assert typeerror!(
+               [x],
+               (
+                 fun = if x, do: &String.to_integer/1, else: &String.to_integer/2
+                 fun.("1")
+               )
+             )
+             |> strip_ansi() == ~l"""
+             expected a 1-arity function on function call:
+
+                 fun.("1")
+
+             but got function with arities 1,2:
+
+                 (binary() -> integer()) or (binary(), integer() -> integer())
+
+             where "fun" was given the type:
+
+                 # type: (binary() -> integer()) or (binary(), integer() -> integer())
+                 # from: types_test.ex:LINE-4
+                 fun =
+                   if x do
+                     &String.to_integer/1
+                   else
+                     &String.to_integer/2
+                   end
+
+             hint: you must select which arity you are applying to by using `is_function/2` when you have a union of functions
+             """
+
+      assert typecheck!(
+               [x],
+               (
+                 fun = if x, do: &String.to_integer/1, else: &String.to_integer/2
+                 if is_function(fun, 1), do: fun.("1"), else: fun.("1", 10)
+               )
+             ) == integer()
+
+      # No hint when the arity is not in the union
+      assert typeerror!(
+               [x],
+               (
+                 fun = if x, do: &String.to_integer/1, else: &String.to_integer/2
+                 fun.("1", 10, :extra)
+               )
+             )
+             |> strip_ansi() == ~l"""
+             expected a 3-arity function on function call:
+
+                 fun.("1", 10, :extra)
+
+             but got function with arities 1,2:
+
+                 (binary() -> integer()) or (binary(), integer() -> integer())
+
+             where "fun" was given the type:
+
+                 # type: (binary() -> integer()) or (binary(), integer() -> integer())
+                 # from: types_test.ex:LINE-4
+                 fun =
+                   if x do
+                     &String.to_integer/1
+                   else
+                     &String.to_integer/2
+                   end
+             """
+
+      # No hint when the arity is explicitly excluded
+      assert typeerror!(
+               [x],
+               case x do
+                 fun when is_function(fun) and not is_function(fun, 1) -> fun.(1)
+               end
+             )
+             |> strip_ansi() == ~l"""
+             expected a 1-arity function on function call:
+
+                 fun.(1)
+
+             but got function with arities other than 1:
+
+                 dynamic(fun() and not (none() -> term()))
+
+             where "fun" was given the types:
+
+                 # type: dynamic(fun())
+                 # from: types_test.ex:LINE-3
+                 is_function(fun)
+
+                 # type: dynamic(fun() and not (none() -> term()))
+                 # from: types_test.ex:LINE-3
+                 is_function(fun, 1)
              """
     end
 
@@ -363,7 +468,7 @@ defmodule Module.Types.ExprTest do
 
                  123 = &{:ok, &1}
 
-             because the right-hand side has type:
+             because the right side has type:
 
                  (term() -> dynamic({:ok, term()}))
              """
@@ -2141,7 +2246,7 @@ defmodule Module.Types.ExprTest do
 
                  :baz = x
 
-             because the right-hand side has type:
+             because the right side has type:
 
                  dynamic(:bar or :foo)
 
@@ -3001,31 +3106,31 @@ defmodule Module.Types.ExprTest do
 
     test "and reports violations" do
       assert typeerror!([x = 123], x and true) =~ """
-             the following conditional expression will always fail:
+             the left side of "and" is incompatible with its expected type:
 
-                 x
+                 x and ...
 
-             because it evaluates to:
+             it is expected to be a boolean but it has type:
 
                  integer()
              """
 
       assert typeerror!([x = true], x and true) =~ """
-             the following conditional expression will always succeed:
+             the left side does not contribute to the result of "and":
 
-                 x
+                 x and ...
 
-             because it evaluates to:
+             because it always evaluates to:
 
                  dynamic(true)
              """
 
       assert typeerror!([x = false], x and true) =~ """
-             the following conditional expression will never succeed:
+             the right side of "and" (shown as ... below) will never execute:
 
-                 x
+                 x and ...
 
-             because it evaluates to:
+             because the left side always evaluates to:
 
                  dynamic(false)
              """
@@ -3033,83 +3138,158 @@ defmodule Module.Types.ExprTest do
 
     test "or reports violations" do
       assert typeerror!([x = 123], x or true) =~ """
-             the following conditional expression will always fail:
+             the left side of "or" is incompatible with its expected type:
 
-                 x
+                 x or ...
 
-             because it evaluates to:
+             it is expected to be a boolean but it has type:
 
                  integer()
              """
 
       assert typeerror!([x = true], x or true) =~ """
-             the following conditional expression will always succeed:
+             the right side of "or" (shown as ... below) will never execute:
 
-                 x
+                 x or ...
 
-             because it evaluates to:
+             because the left side always evaluates to:
 
                  dynamic(true)
              """
 
       assert typeerror!([x = false], x or true) =~ """
-             the following conditional expression will never succeed:
+             the left side does not contribute to the result of "or":
 
-                 x
+                 x or ...
 
-             because it evaluates to:
+             because it always evaluates to:
 
                  dynamic(false)
              """
+
+      assert typeerror!([x, y = true], is_boolean(x) and (x or y or true)) =~ """
+             the right side of "or" (shown as ... below) will never execute:
+
+                 x or y or ...
+
+             because the left side always evaluates to:
+
+                 true
+             """
+    end
+
+    test "and/or report non-boolean violations once" do
+      assert {_, [%{message: message}]} = typediag!([x = 123], x or true)
+      assert message =~ ~s(the left side of "or" is incompatible)
     end
 
     test "|| reports violations" do
       assert typeerror!([x = 123], x || true) =~ """
-             the right-hand side of || will never execute:
+             the right side of "||" (shown as ... below) will never execute:
 
                  x || ...
 
-             because the left-hand side always evaluates to:
+             because the left side always evaluates to:
 
                  integer()
              """
 
       assert typeerror!([x = 123], System.get_env("foo") || x || true) =~ """
-             the right-hand side of || (shown as ... below) will never execute:
+             the right side of "||" (shown as ... below) will never execute:
 
                  System.get_env("foo") || x || ...
 
-             because the left-hand side always evaluates to:
+             because the left side always evaluates to:
 
                  dynamic(binary() or integer())
 
              """
 
-      assert typewarn!([x = false], x || true) |> elem(1) =~ """
-             the right-hand side of || will always execute:
+      assert typewarn!([x = false], x || true) |> elem(1) =~ ~l"""
+             the left side does not contribute to the result of "||":
 
                  x || ...
 
-             because the left-hand side always evaluates to:
+             because it always evaluates to:
 
                  dynamic(false)
+
+             where "x" was given the type:
+
+                 # type: dynamic(false)
+                 # from: types_test.ex:LINE
+                 x = false
              """
     end
 
-    test "if, unless, and && report violations" do
-      message = """
-      the following conditional expression:
+    test "&& reports violations" do
+      assert typeerror!([x = 123], x && :a) =~ """
+             the left side does not contribute to the result of "&&":
 
-          x
+                 x && ...
 
-      will always evaluate to:
+             because it always evaluates to:
 
-          integer()
-      """
+                 integer()
+             """
 
-      assert typeerror!([x = 123], if(x, do: :a)) =~ message
-      assert typeerror!([x = 123], unless(x, do: :a)) =~ message
-      assert typeerror!([x = 123], x && :a) =~ message
+      assert typewarn!([x = nil], x && :a) |> elem(1) =~ ~l"""
+             the right side of "&&" (shown as ... below) will never execute:
+
+                 x && ...
+
+             because the left side always evaluates to:
+
+                 dynamic(nil)
+
+             where "x" was given the type:
+
+                 # type: dynamic(nil)
+                 # from: types_test.ex:LINE
+                 x = nil
+
+             hint: the right side is either unreachable or only reachable on code paths that will fail, so it can likely be removed
+             """
+    end
+
+    test "if and unless report violations" do
+      assert typeerror!([x = 123], if(x, do: :a)) =~ """
+             the "else" branch of "if" will never execute because the following condition:
+
+                 x
+
+             always evaluates to:
+
+                 integer()
+             """
+
+      assert typewarn!([x = nil], if(x, do: :a)) |> elem(1) =~ ~l"""
+             the "do" branch of "if" will never execute because the following condition:
+
+                 x
+
+             always evaluates to:
+
+                 dynamic(nil)
+
+             where "x" was given the type:
+
+                 # type: dynamic(nil)
+                 # from: types_test.ex:LINE
+                 x = nil
+
+             hint: the "do" branch is either unreachable or only reachable on code paths that will fail, so it can likely be removed
+             """
+
+      assert typeerror!([x], is_integer(x) and if(is_integer(x), do: :a)) =~ """
+             the "else" branch of "if" will never execute because the following condition:
+
+                 is_integer(x)
+
+             always evaluates to:
+
+                 true
+             """
     end
 
     test "! reports violations" do
@@ -3137,6 +3317,12 @@ defmodule Module.Types.ExprTest do
              will always evaluate to true because its inner expression has type:
 
                  dynamic(nil)
+
+             where "x" was given the type:
+
+                 # type: dynamic(nil)
+                 # from: types_test.ex:LINE
+                 x = nil
              """
 
       assert typeerror!([x = 123], !!x) =~ ~l"""
@@ -3357,6 +3543,21 @@ defmodule Module.Types.ExprTest do
              previous clauses have already matched on the following types:
 
                  :throw, binary()
+             """
+    end
+
+    test "catch: reports error from pattern that will never match with guards" do
+      assert typeerror!(
+               try do
+                 flunk("whatever")
+               catch
+                 {x, "ab" = 256} when x > 1 -> x
+                 _ -> :other
+               end
+             ) == ~l"""
+             the following pattern will never match:
+
+                 {x, "ab" = 256}
              """
     end
 
@@ -4018,7 +4219,7 @@ defmodule Module.Types.ExprTest do
                    %{limit: l} ->
                      is_map_key(x, :a) and
                        case "" do
-                         <<_::size(l)>> -> true
+                         <<_::size(^l)>> -> true
                          _ -> false
                        end
 
@@ -4492,7 +4693,7 @@ defmodule Module.Types.ExprTest do
 
                  :ok <- System.get_env(x)
 
-             because the right-hand side has type:
+             because the right side has type:
 
                  dynamic(nil or binary())
              """

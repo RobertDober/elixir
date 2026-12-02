@@ -614,17 +614,27 @@ defmodule Kernel.SpecialForms do
       import List, only: [flatten: 1]
       import String, except: [split: 2]
 
-  Importing the same module again will erase the previous imports,
-  except when the `except` option is used, which is always exclusive
-  on a previously declared `import/2`. If there is no previous import,
-  then it applies to all functions and macros in the module. For
-  example:
+  Importing the same module again replaces the previous selection,
+  except when `:except` is given without `:only`. In this case,
+  `:except` removes entries from the previous selection, even if
+  it is empty. If there is no previous import, it applies to all
+  functions and macros in the module. For example:
 
       import List, only: [flatten: 1, keyfind: 4]
       import List, except: [flatten: 1]
 
   After the two import calls above, only `List.keyfind/4` will be
   imported.
+
+  `:except` can also be combined with `only: :functions`, `only: :macros`,
+  or `only: :sigils`. Since `:only` always replaces the previous selection,
+  `:except` then applies to all functions, macros, or sigils in the module:
+
+      import List, only: [flatten: 1]
+      import List, only: :functions, except: [flatten: 1]
+
+  After the two import calls above, all functions in `List` except
+  `List.flatten/1` will be imported.
 
   ## Underscore functions
 
@@ -708,14 +718,18 @@ defmodule Kernel.SpecialForms do
 
   In the environment you can access the filename, line numbers,
   set up aliases, the function and others.
+
+  It is available in macro bodies, including guards nested inside them.
+  It is not supported in the head guards of `defmacro/2` or `defmacrop/2`.
   """
   defmacro __CALLER__, do: error!([])
 
   @doc """
   Returns the stacktrace for the currently handled exception.
 
-  It is available only in the `catch` and `rescue` clauses of `try/1`
-  expressions and function definitions.
+  It is available in the bodies of `catch` and `rescue` clauses of `try/1`
+  expressions and function definitions, including guards nested inside those
+  bodies. It is not supported in `catch` or `rescue` clause head guards.
 
   To retrieve the stacktrace of the current process, use
   `Process.info(self(), :current_stacktrace)` instead.

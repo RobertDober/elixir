@@ -1263,7 +1263,7 @@ defmodule Module.Types.Apply do
   end
 
   defp remote_apply(Map, :get_lazy, _info, [map, key, fun] = args_types, stack) do
-    case fun_apply(fun, []) do
+    case fun_apply(fun, [], stack.mode == :static) do
       {:ok, default} ->
         case map_get(map, key) do
           {:ok, value} -> {:ok, return(opt_union(value, default), args_types, stack)}
@@ -1281,7 +1281,7 @@ defmodule Module.Types.Apply do
   end
 
   defp remote_apply(Map, :put_new_lazy, _info, [map, key, fun] = args_types, stack) do
-    case fun_apply(fun, []) do
+    case fun_apply(fun, [], stack.mode == :static) do
       {:ok, value} -> map_put_new(map, key, value, :put_new_lazy, args_types, stack)
       reason -> {:error, {:badapply, fun, [], reason}}
     end
@@ -1308,7 +1308,7 @@ defmodule Module.Types.Apply do
   end
 
   defp remote_apply(Map, :pop_lazy, _info, [map, key, fun] = args_types, stack) do
-    case fun_apply(fun, []) do
+    case fun_apply(fun, [], stack.mode == :static) do
       {:ok, default} ->
         case map_update(map, key, :delete, :keep, true) do
           {value, descr, _errors} ->
@@ -1738,7 +1738,7 @@ defmodule Module.Types.Apply do
   ## Funs
 
   def fun(fun_type, args_types, call, stack, context) do
-    case fun_apply(fun_type, args_types) do
+    case fun_apply(fun_type, args_types, stack.mode == :static) do
       {:ok, res} ->
         {res, context}
 
@@ -1947,7 +1947,7 @@ defmodule Module.Types.Apply do
 
   # Check all old values together: a single unmatched fragment must not reject the update.
   defp map_update_check_callback({old_values, _descr, _errors} = result, fun, gradual?) do
-    unless empty?(old_values) do
+    if not empty?(old_values) do
       arguments = [if(gradual?, do: dynamic(old_values), else: old_values)]
 
       case fun_apply_or_none(fun, arguments) do
@@ -2102,15 +2102,26 @@ defmodule Module.Types.Apply do
           # When there is an argument error, we trace the arguments
           {message, elem(expr, 2), hints}
 
-        {:badarity, arities} ->
-          info =
-            case arities do
-              [arity] -> "function with arity #{arity}"
-              _ -> "function with arities #{Enum.join(arities, ",")}"
+        {:badarity, kind, arities} ->
+          arity = length(args_types)
+
+          # The hint only applies if the function may have the given arity
+          {info, mixed_arity?} =
+            case {kind, arities} do
+              {:positive, [single]} ->
+                {"function with arity #{single}", false}
+
+              {:positive, _} ->
+                {"function with arities #{Enum.join(arities, ",")}", arity in arities}
+
+              {:negative, _} ->
+                {"function with arities other than #{arity}", arity not in arities}
             end
 
+          hints = if mixed_arity?, do: [:mixed_arity], else: []
+
           message = """
-          expected a #{length(args_types)}-arity function on #{mfa_or_call}:
+          expected a #{arity}-arity function on #{mfa_or_call}:
 
               #{expr_to_string(expr) |> indent(4)}
 
@@ -2119,7 +2130,7 @@ defmodule Module.Types.Apply do
               #{to_quoted_string(fun_type) |> indent(4)}
           """
 
-          {message, elem(expr, 0), []}
+          {message, elem(expr, 0), hints}
 
         :badfun ->
           message = """

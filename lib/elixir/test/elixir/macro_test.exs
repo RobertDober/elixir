@@ -823,6 +823,36 @@ defmodule MacroTest do
              """
     end
 
+    test "unless expression" do
+      x = false
+      map = %{a: 5, b: 1}
+
+      {result, formatted} =
+        dbg_format(
+          unless true and x do
+            map[:a] * 2
+          else
+            map[:b]
+          end
+        )
+
+      assert result == 10
+
+      assert formatted =~ "macro_test.exs"
+
+      assert formatted =~ """
+             Unless condition:
+             true and x #=> false
+
+             Unless expression:
+             unless true and x do
+               map[:a] * 2
+             else
+               map[:b]
+             end #=> 10
+             """
+    end
+
     test "if expression that raises" do
       x = true
 
@@ -1905,6 +1935,22 @@ defmodule MacroTest do
     refute Macro.quoted_literal?(quote(do: <<102, rest::binary>>))
     refute Macro.quoted_literal?({:__block__, [], [quote(do: var)]})
     refute Macro.quoted_literal?({:__block__, [], [1, 2]})
+  end
+
+  test "quoted_literal?/2" do
+    var? = &match?({name, _, ctx} when is_atom(name) and is_atom(ctx), &1)
+
+    assert Macro.quoted_literal?(quote(do: var), var?)
+    assert Macro.quoted_literal?(quote(do: {"foo", var}), var?)
+    assert Macro.quoted_literal?(quote(do: {"foo", var, :bar}), var?)
+    assert Macro.quoted_literal?(quote(do: [1, var]), var?)
+    assert Macro.quoted_literal?(quote(do: %{foo: var}), var?)
+    assert Macro.quoted_literal?(quote(do: %URI{path: var}), var?)
+    assert Macro.quoted_literal?({:__block__, [], [quote(do: var)]}, var?)
+    refute Macro.quoted_literal?(quote(do: {"foo", var.()}), var?)
+    refute Macro.quoted_literal?(quote(do: [1, URI.parse(var)]), var?)
+
+    assert Macro.quoted_literal?(quote(do: URI.parse("/")), &match?({{:., _, _}, _, _}, &1))
   end
 
   test "underscore/1" do

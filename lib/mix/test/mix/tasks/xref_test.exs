@@ -451,6 +451,10 @@ defmodule Mix.Tasks.XrefTest do
         * lib/c.ex (1)
         * lib/b.ex (1)
         * lib/a.ex (1)
+
+      Top 2 compile-connected files with most transitive dependencies:
+        * lib/b.ex (4 transitive dependencies, 1 compile-time dependent)
+        * lib/d.ex (1 transitive dependency, 1 compile-time dependent)
       """)
     end
 
@@ -475,6 +479,10 @@ defmodule Mix.Tasks.XrefTest do
         * lib/b.ex (1)
         * lib/c.ex (0)
         * lib/a.ex (0)
+
+      Top 2 compile-connected files with most transitive dependencies:
+        * lib/b.ex (4 transitive dependencies, 1 compile-time dependent)
+        * lib/d.ex (1 transitive dependency, 1 compile-time dependent)
       """)
     end
 
@@ -499,7 +507,149 @@ defmodule Mix.Tasks.XrefTest do
         * lib/e.ex (0)
         * lib/c.ex (0)
         * lib/a.ex (0)
+
+      Top 2 compile-connected files with most transitive dependencies:
+        * lib/b.ex (4 transitive dependencies, 1 compile-time dependent)
+        * lib/d.ex (1 transitive dependency, 1 compile-time dependent)
       """)
+    end
+
+    test "stats with compile-connected label and min transitive dependencies" do
+      args = ~w[--format stats --label compile-connected --min-transitive-dependencies 2]
+
+      assert_graph(args, """
+      Tracked files: 5 (nodes)
+      Compile dependencies: 3 (edges)
+      Exports dependencies: 0 (edges)
+      Runtime dependencies: 3 (edges)
+      Cycles: 1
+
+      Top 5 files with most outgoing dependencies:
+        * lib/a.ex (1)
+        * lib/e.ex (0)
+        * lib/d.ex (0)
+        * lib/c.ex (0)
+        * lib/b.ex (0)
+
+      Top 5 files with most incoming dependencies:
+        * lib/b.ex (1)
+        * lib/e.ex (0)
+        * lib/d.ex (0)
+        * lib/c.ex (0)
+        * lib/a.ex (0)
+
+      Top 1 compile-connected files with most transitive dependencies:
+        * lib/b.ex (4 transitive dependencies, 1 compile-time dependent)
+      """)
+    end
+
+    test "stats with excluded files" do
+      assert_graph(["--format", "stats", "--exclude", "lib/c.ex"], """
+      Tracked files: 4 (nodes)
+      Compile dependencies: 2 (edges)
+      Exports dependencies: 0 (edges)
+      Runtime dependencies: 2 (edges)
+      Cycles: 1
+
+      Top 4 files with most outgoing dependencies:
+        * lib/b.ex (2)
+        * lib/d.ex (1)
+        * lib/a.ex (1)
+        * lib/e.ex (0)
+
+      Top 4 files with most incoming dependencies:
+        * lib/e.ex (2)
+        * lib/b.ex (1)
+        * lib/a.ex (1)
+        * lib/d.ex (0)
+
+      Top 1 compile-connected files with most transitive dependencies:
+        * lib/b.ex (2 transitive dependencies, 1 compile-time dependent)
+      """)
+    end
+
+    test "stats with sink" do
+      assert_graph(["--format", "stats", "--sink", "lib/c.ex"], """
+      Tracked files: 3 (nodes)
+      Compile dependencies: 1 (edges)
+      Exports dependencies: 0 (edges)
+      Runtime dependencies: 2 (edges)
+      Cycles: 1
+
+      Top 3 files with most outgoing dependencies:
+        * lib/b.ex (2)
+        * lib/a.ex (1)
+        * lib/c.ex (0)
+
+      Top 3 files with most incoming dependencies:
+        * lib/c.ex (1)
+        * lib/b.ex (1)
+        * lib/a.ex (1)
+
+      Top 1 compile-connected files with most transitive dependencies:
+        * lib/b.ex (2 transitive dependencies, 1 compile-time dependent)
+      """)
+    end
+
+    test "stats sorts compile-connected files with the same transitive dependencies by dependents" do
+      files = %{
+        "lib/a.ex" => """
+        defmodule A do
+          B.b()
+          C.c()
+        end
+        """,
+        "lib/b.ex" => """
+        defmodule B do
+          def b, do: D.d()
+        end
+        """,
+        "lib/c.ex" => """
+        defmodule C do
+          def c, do: D.d()
+        end
+        """,
+        "lib/d.ex" => """
+        defmodule D do
+          def d, do: :ok
+        end
+        """,
+        "lib/e.ex" => """
+        defmodule E do
+          B.b()
+        end
+        """
+      }
+
+      assert_graph(
+        ["--format", "stats"],
+        """
+        Tracked files: 5 (nodes)
+        Compile dependencies: 3 (edges)
+        Exports dependencies: 0 (edges)
+        Runtime dependencies: 2 (edges)
+        Cycles: 0
+
+        Top 5 files with most outgoing dependencies:
+          * lib/a.ex (2)
+          * lib/e.ex (1)
+          * lib/c.ex (1)
+          * lib/b.ex (1)
+          * lib/d.ex (0)
+
+        Top 5 files with most incoming dependencies:
+          * lib/d.ex (2)
+          * lib/b.ex (2)
+          * lib/c.ex (1)
+          * lib/e.ex (0)
+          * lib/a.ex (0)
+
+        Top 2 compile-connected files with most transitive dependencies:
+          * lib/b.ex (1 transitive dependency, 2 compile-time dependents)
+          * lib/c.ex (1 transitive dependency, 1 compile-time dependent)
+        """,
+        files: files
+      )
     end
 
     test "cycles" do
@@ -719,6 +869,45 @@ defmodule Mix.Tasks.XrefTest do
         `-- lib/d.ex (compile)
         """)
       end
+    end
+
+    test "filter by compile-connected label with min transitive dependencies" do
+      # lib/b.ex has 3 direct dependencies and 4 transitive ones, lib/d.ex has 1
+      args = ~w[--label compile-connected --min-transitive-dependencies 4 --fail-above 1]
+
+      assert_graph(args, """
+      lib/a.ex
+      `-- lib/b.ex (compile)
+      """)
+    end
+
+    test "filter by compile-connected label with min transitive dependencies and fail-above" do
+      message = "Too many references (found: 1, permitted: 0)"
+
+      assert_raise Mix.Error, message, fn ->
+        args = ~w[--label compile-connected --min-transitive-dependencies 4 --fail-above 0]
+
+        assert_graph(args, """
+        lib/a.ex
+        `-- lib/b.ex (compile)
+        """)
+      end
+    end
+
+    test "bad min_transitive_dependencies" do
+      in_fixture("no_mixfile", fn ->
+        message = "--min-transitive-dependencies requires --label compile-connected"
+
+        assert_raise Mix.Error, message, fn ->
+          Mix.Tasks.Xref.run(~w[graph --label compile --min-transitive-dependencies 2])
+        end
+
+        message = "--min-transitive-dependencies must be greater than 0"
+
+        assert_raise Mix.Error, message, fn ->
+          Mix.Tasks.Xref.run(~w[graph --label compile-connected --min-transitive-dependencies 0])
+        end
+      end)
     end
 
     test "exclude many with fail-above" do
@@ -1094,6 +1283,8 @@ defmodule Mix.Tasks.XrefTest do
                  Top 2 files with most incoming dependencies:
                    * lib/foo.ex (1)
                    * lib/bar.ex (0)
+
+                 No compile-connected files found
                  """
         end)
       end)
@@ -1131,6 +1322,8 @@ defmodule Mix.Tasks.XrefTest do
                  Top 2 files with most incoming dependencies:
                    * lib/foo.ex (1)
                    * lib/bar.ex (0)
+
+                 No compile-connected files found
                  """
 
           Mix.Tasks.Xref.run(["callers", "Foo"])
@@ -1341,6 +1534,123 @@ defmodule Mix.Tasks.XrefTest do
       |> String.replace("├──", "|--")
       |> String.replace("└──", "`--")
       |> String.replace("│", "|")
+    end
+  end
+
+  describe "mix xref explain FILE" do
+    test "explains a compile-connected file" do
+      assert_explain("lib/b.ex", """
+      lib/b.ex has 1 compile-time dependent and 4 transitive dependencies.
+
+      Compile-time dependents:
+        * lib/a.ex
+
+      Direct dependencies of lib/b.ex (and the transitive dependencies of each):
+        * lib/a.ex (4)
+        * lib/c.ex (2)
+        * lib/e.ex (0)
+
+      Each compile-time dependent is recompiled whenever lib/b.ex or any of its
+      transitive dependencies changes. To avoid it, you can either:
+
+        1. Run "mix xref trace DEPENDENT --label compile" to find where a dependent
+           depends on lib/b.ex at compile time and remove that dependency
+
+        2. Remove dependencies from lib/b.ex, starting with the direct dependencies
+           with most transitive dependencies
+      """)
+    end
+
+    test "lists all compile-time dependents" do
+      files = %{
+        "lib/a.ex" => """
+        defmodule A do
+          B.b()
+          C.c()
+        end
+        """,
+        "lib/b.ex" => """
+        defmodule B do
+          def b, do: D.d()
+        end
+        """,
+        "lib/c.ex" => """
+        defmodule C do
+          def c, do: D.d()
+        end
+        """,
+        "lib/d.ex" => """
+        defmodule D do
+          def d, do: :ok
+        end
+        """,
+        "lib/e.ex" => """
+        defmodule E do
+          B.b()
+        end
+        """
+      }
+
+      assert_explain(
+        "lib/b.ex",
+        """
+        lib/b.ex has 2 compile-time dependents and 1 transitive dependency.
+
+        Compile-time dependents:
+          * lib/a.ex
+          * lib/e.ex
+
+        Direct dependencies of lib/b.ex (and the transitive dependencies of each):
+          * lib/d.ex (0)
+
+        Each compile-time dependent is recompiled whenever lib/b.ex or any of its
+        transitive dependencies changes. To avoid it, you can either:
+
+          1. Run "mix xref trace DEPENDENT --label compile" to find where a dependent
+             depends on lib/b.ex at compile time and remove that dependency
+
+          2. Remove dependencies from lib/b.ex, starting with the direct dependencies
+             with most transitive dependencies
+        """,
+        files
+      )
+    end
+
+    test "explains a file without compile-time dependents" do
+      assert_explain("lib/c.ex", """
+      lib/c.ex has no compile-time dependents and 2 transitive dependencies.
+
+      Direct dependencies of lib/c.ex (and the transitive dependencies of each):
+        * lib/d.ex (1)
+      """)
+    end
+
+    test "explains a file without dependencies" do
+      assert_explain("lib/e.ex", """
+      lib/e.ex has 1 compile-time dependent and no transitive dependencies.
+
+      Compile-time dependents:
+        * lib/b.ex
+      """)
+    end
+
+    test "raises on unknown file" do
+      assert_raise Mix.Error, "File could not be found: lib/unknown.ex", fn ->
+        assert_explain("lib/unknown.ex", "")
+      end
+    end
+
+    defp assert_explain(file, expected, files \\ @default_files) do
+      in_fixture("no_mixfile", fn ->
+        generate_files(files)
+
+        assert Mix.Task.run("xref", ["explain", file]) == :ok
+
+        assert ["Compiling " <> _, "Generated sample app" | result] =
+                 receive_until_no_messages([]) |> String.split("\n")
+
+        assert Enum.join(result, "\n") == expected
+      end)
     end
   end
 

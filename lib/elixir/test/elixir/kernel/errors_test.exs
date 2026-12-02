@@ -27,7 +27,7 @@ defmodule Kernel.ErrorsTest do
 
   test "invalid __CALLER__" do
     assert_compile_error(
-      ["nofile:1:34", "__CALLER__ is available only inside defmacro and defmacrop"],
+      ["nofile:1:34", "__CALLER__ is available only inside defmacro and defmacrop bodies"],
       ~c"defmodule Sample do def hello do __CALLER__ end end"
     )
   end
@@ -36,7 +36,7 @@ defmodule Kernel.ErrorsTest do
     assert_compile_error(
       [
         "nofile:1:34",
-        "__STACKTRACE__ is available only inside catch and rescue clauses of try expressions"
+        "__STACKTRACE__ is available only in the bodies of catch and rescue clauses of try expressions"
       ],
       ~c"defmodule Sample do def hello do __STACKTRACE__ end end"
     )
@@ -44,9 +44,79 @@ defmodule Kernel.ErrorsTest do
     assert_compile_error(
       [
         "nofile:1:66",
-        "__STACKTRACE__ is available only inside catch and rescue clauses of try expressions"
+        "__STACKTRACE__ is available only in the bodies of catch and rescue clauses of try expressions"
       ],
       ~c"defmodule Sample do try do raise \"oops\" rescue _ -> def hello do __STACKTRACE__ end end end"
+    )
+  end
+
+  test "try without do" do
+    assert_compile_error(["nofile:2:18:", "missing :do option in \"try\""], ~c"""
+    defmodule MissingTryDo do
+      def f(x), do: (try rescue: (x -> x))
+    end
+    """)
+  end
+
+  test "__CALLER__ in a macro head guard" do
+    assert_compile_error(
+      ["nofile:2:26", "__CALLER__ is not supported in macro head guards"],
+      """
+      defmodule Sample do
+        defmacro check(x) when __CALLER__.line > 0, do: x
+      end
+      """
+    )
+  end
+
+  test "cannot pin compilation environment macros in a macro body" do
+    for name <- ~w(__CALLER__ __MODULE__ __DIR__ __ENV__) do
+      assert_compile_error(
+        "invalid argument for unary operator ^, expected an existing variable, got: ^#{name}",
+        """
+        defmodule Sample do
+          defmacro check(value), do: (^#{name} = value)
+          def run, do: check(nil)
+        end
+        """
+      )
+    end
+  end
+
+  test "cannot pin __STACKTRACE__ in a rescue body" do
+    assert_compile_error(
+      "invalid argument for unary operator ^, expected an existing variable, got: ^__STACKTRACE__",
+      """
+      defmodule Sample do
+        def check(value) do
+          try do
+            raise "oops"
+          rescue
+            _ -> ^__STACKTRACE__ = value
+          end
+        end
+      end
+      """
+    )
+  end
+
+  test "__STACKTRACE__ in a catch clause guard" do
+    assert_compile_error(
+      [
+        "nofile:6:22",
+        "__STACKTRACE__ is available only in the bodies of catch and rescue clauses"
+      ],
+      """
+      defmodule Sample do
+        def check do
+          try do
+            throw(:ok)
+          catch
+            x when is_list(__STACKTRACE__) -> x
+          end
+        end
+      end
+      """
     )
   end
 
@@ -133,6 +203,17 @@ defmodule Kernel.ErrorsTest do
       ~c"""
       defmodule Sample do
         defp foo, do: bar()
+      end
+      """
+    )
+  end
+
+  test "undefined <- operator in a macro body" do
+    assert_compile_error(
+      ["nofile:2:25: Sample.m/1", "undefined function <-/2"],
+      ~c"""
+      defmodule Sample do
+        defmacro m(x), do: (x <- x)
       end
       """
     )
@@ -823,6 +904,36 @@ defmodule Kernel.ErrorsTest do
     assert_compile_error(
       ["nofile:1: ", "macro foo/1 given to @compile :inline"],
       ~c"defmodule Test do @compile {:inline, foo: 1}; defmacro foo(_), do: :ok end"
+    )
+  end
+
+  test "malformed @compile inline" do
+    assert_compile_error(
+      [
+        "nofile:1: ",
+        "expected a proper list of {name, arity} pairs for @compile :inline",
+        "found non-list term: 1"
+      ],
+      ~c"defmodule Test do @compile {:inline, 1} end"
+    )
+
+    for inlines <- [~c"[1]", ~c"[g: \"s\"]", ~c"[g: 0.0]"] do
+      assert_compile_error(
+        [
+          "nofile:1: ",
+          "expected a {name, arity} pair in @compile :inline with an atom name and a non-negative integer arity"
+        ],
+        ~c"defmodule Test do @compile {:inline, #{inlines}}; def g, do: :ok end"
+      )
+    end
+
+    assert_compile_error(
+      [
+        "nofile:1: ",
+        "expected a proper list of {name, arity} pairs for @compile :inline",
+        "found non-list term: tail"
+      ],
+      ~c"defmodule Test do @compile {:inline, [{:g, 0} | :tail]}; def g, do: :ok end"
     )
   end
 

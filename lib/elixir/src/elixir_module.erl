@@ -5,7 +5,7 @@
 -module(elixir_module).
 -export([file/1, data_tables/1, is_open/1, mode/1, delete_definition_attributes/6,
          compile/6, expand_callback/6, format_error/1, compiler_modules/0, exports_md5/3,
-         write_cache/3, read_cache/2, next_counter/1, taint/1, cache_env/1, get_cached_env/1]).
+         write_cache/3, read_cache/2, next_counter/1, taint/1, taint_count/1, cache_env/1, get_cached_env/1]).
 -include("elixir.hrl").
 -define(counter_attr, {elixir, counter}).
 -define(cache_key, {elixir, cache_env}).
@@ -73,10 +73,18 @@ next_counter(Module) ->
 taint(Module) ->
   try
     {DataSet, _} = data_tables(Module),
-    ets:insert(DataSet, [{{elixir, taint}}]),
+    ets:update_counter(DataSet, {elixir, taint}, 1, {{elixir, taint}, 0}),
     true
   catch
     _:_ -> false
+  end.
+
+taint_count(Module) ->
+  try
+    {DataSet, _} = data_tables(Module),
+    ets:lookup_element(DataSet, {elixir, taint}, 2, 0)
+  catch
+    error:badarg -> 0
   end.
 
 cache_env(#{line := Line, module := Module} = E) ->
@@ -151,7 +159,7 @@ compile(Meta, Module, ModuleAsCharlist, Block, Vars, Prune, E) ->
   Line = erl_anno:line(Anno),
 
   File = ?key(E, file),
-  check_module_availability(Module, Line, E),
+  Redefined = check_module_availability(Module, Line, E),
   elixir_env:trace(defmodule, E),
 
   CompilerModules = compiler_modules(),
@@ -230,13 +238,15 @@ compile(Meta, Module, ModuleAsCharlist, Block, Vars, Prune, E) ->
 
         compile_error_if_tainted(DataSet, E),
         Binary = elixir_erl:compile(ModuleMap, Signatures),
-        Autoload = Forceload or proplists:get_value(autoload, CompileOpts, false),
+        %% If a previous version is loaded, we load the new one immediately,
+        %% otherwise the previous version would still be used.
+        Autoload = Forceload or Redefined or proplists:get_value(autoload, CompileOpts, false),
         spawn_parallel_checker(CheckerInfo, Module, ModuleMap, Signatures, BeamLocation),
         {Binary, PersistedAttributes, Autoload}
       end),
 
     Autoload andalso code:load_binary(Module, BeamLocation, Binary),
-    make_module_available(Module, Binary, Autoload),
+    make_module_available(Module, Line, Redefined, Binary, Autoload),
     put_compiler_modules(CompilerModules),
     eval_callbacks(Line, DataBag, after_compile, [CallbackE, Binary], CallbackE),
     elixir_env:trace({on_module, Binary, none}, ModuleE),
@@ -306,7 +316,8 @@ validate_compile_opt(Opt, Defs, Unreachable, Line, E) when is_list(Opt) ->
 validate_compile_opt(Opt, _Defs, _Unreachable, _Line, _E) ->
   [Opt].
 
-validate_inlines([Inline | Inlines], Defs, Unreachable, Acc) ->
+validate_inlines([{Name, Arity} = Inline | Inlines], Defs, Unreachable, Acc)
+    when is_atom(Name), is_integer(Arity), Arity >= 0 ->
   case lists:keyfind(Inline, 1, Defs) of
     false ->
       {error, {undefined_function, {compile, inline}, Inline}};
@@ -318,7 +329,12 @@ validate_inlines([Inline | Inlines], Defs, Unreachable, Acc) ->
         false -> validate_inlines(Inlines, Defs, Unreachable, [Inline | Acc])
       end
   end;
-validate_inlines([], _Defs, _Unreachable, Acc) -> {ok, Acc}.
+validate_inlines([], _Defs, _Unreachable, Acc) ->
+  {ok, Acc};
+validate_inlines([Invalid | _], _Defs, _Unreachable, _Acc) ->
+  {error, {invalid_inline_entry, Invalid}};
+validate_inlines(Invalid, _Defs, _Unreachable, _Acc) ->
+  {error, {invalid_inline_list, Invalid}}.
 
 validate_on_load_attribute({on_load, Def}, Defs, Bag, Line, E) ->
   case lists:keyfind(Def, 1, Defs) of
@@ -371,6 +387,7 @@ compile_undef(Module, Fun, Arity, Stack) ->
   end.
 
 %% Handle reserved modules and duplicates.
+%% Returns true if a previous version of the module is loaded.
 
 check_module_availability(Module, Line, E) ->
   Reserved = ['Elixir.True', 'Elixir.False', 'Elixir.Nil',
@@ -386,12 +403,13 @@ check_module_availability(Module, Line, E) ->
     false ->
       case code:ensure_loaded(Module) of
         {module, _} ->
-          elixir_errors:file_warn([{line, Line}], E, ?MODULE, {module_defined, Module});
+          elixir_errors:file_warn([{line, Line}], E, ?MODULE, {module_defined, Module}),
+          true;
         {error, _}  ->
-          ok
+          false
       end;
     true ->
-      ok
+      erlang:module_loaded(Module)
   end.
 
 %% Hook that builds both attribute and functions and set up common hooks.
@@ -520,25 +538,31 @@ expand_callback(Line, M, F, Args, Acc, Fun) ->
   E = elixir_env:reset_vars(Acc),
   S = elixir_env:env_to_ex(E),
   Meta = [{line, Line}, {required, true}],
+  Arity = length(Args),
 
-  {EE, _S, ET} =
-    elixir_dispatch:dispatch_require(Meta, M, F, Args, S, E, fun(AM, AF) ->
-      Fun(AM, AF, Args),
-      {ok, S, E}
-    end),
+  %% We invoke the macro but do not expand its result,
+  %% as that will be done by eval_forms
+  case elixir_dispatch:expand_require(Meta, M, F, Arity, E, true) of
+    {macro, M, Expander} ->
+      elixir_dispatch:check_deprecated(macro, Meta, M, F, Arity, E),
+      Quoted = Expander(Args, {Line, S, E}),
 
-  if
-    is_atom(EE) ->
-      ET;
-    true ->
       try
-        {_Value, _Binding, EF} = elixir:eval_forms(EE, [], ET),
+        Counter = next_counter(?key(E, module)),
+        Linified = elixir_quote:linify_with_context_counter(Meta, {M, Counter}, Quoted),
+        {_Value, _Binding, EF} = elixir:eval_forms(Linified, [], E),
         EF
       catch
         Kind:Reason:Stacktrace ->
-          Info = {M, F, length(Args), location(Line, E)},
+          Info = {M, F, Arity, location(Line, E)},
           erlang:raise(Kind, Reason, prune_stacktrace(Info, Stacktrace))
-      end
+      end;
+
+    error ->
+      elixir_dispatch:check_deprecated(function, Meta, M, F, Arity, E),
+      elixir_env:trace({remote_function, Meta, M, F, Arity}, E),
+      Fun(M, F, Args),
+      E
   end.
 
 %% Add attributes handling to the form
@@ -606,7 +630,7 @@ spawn_parallel_checker(CheckerInfo, Module, ModuleMap, Signatures, BeamLocation)
     end,
   'Elixir.Module.ParallelChecker':spawn(CheckerInfo, Module, ModuleMap, Signatures, BeamLocation, Log).
 
-make_module_available(Module, Binary, Loaded) ->
+make_module_available(Module, Line, Redefined, Binary, Loaded) ->
   case erlang:get(elixir_module_binaries) of
     Current when is_list(Current) ->
       put(elixir_module_binaries, [{Module, Binary} | Current]);
@@ -619,7 +643,7 @@ make_module_available(Module, Binary, Loaded) ->
       ok;
     {PID, _} ->
       Ref = make_ref(),
-      PID ! {module_available, self(), Ref, erlang:get(elixir_compiler_file), Module, Binary, Loaded},
+      PID ! {module_available, self(), Ref, erlang:get(elixir_compiler_file), Line, Redefined, Module, Binary, Loaded},
       receive {Ref, ack} -> ok end
   end.
 
@@ -664,6 +688,12 @@ format_error({module_reserved, Module}) ->
 format_error({module_in_definition, Module, File, Line}) ->
   io_lib:format("cannot define module ~ts because it is currently being defined in ~ts:~B",
     [elixir_aliases:inspect(Module), elixir_utils:relative_to_cwd(File), Line]);
+format_error({invalid_inline_entry, Entry}) ->
+  io_lib:format("expected a {name, arity} pair in @compile :inline with an atom name "
+                "and a non-negative integer arity, got: ~tp", [Entry]);
+format_error({invalid_inline_list, Inlines}) ->
+  io_lib:format("expected a proper list of {name, arity} pairs for @compile :inline, "
+                "found non-list term: ~tp", [Inlines]);
 format_error({undefined_function, {Attr, Key}, {Name, Arity}}) ->
   io_lib:format("undefined function ~ts/~B given to @~ts :~ts", [Name, Arity, Attr, Key]);
 format_error({undefined_function, Attr, {Name, Arity}}) ->

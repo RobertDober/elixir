@@ -25,6 +25,7 @@ defmodule Kernel.ParallelCompiler do
           each_long_compilation: (Path.t() -> term()) | (Path.t(), pid() -> term()),
           each_long_verification: (module() -> term()) | (module(), pid() -> term()),
           each_module: (Path.t(), module(), binary() -> term()),
+          each_deadlock: (-> [Path.t()]),
           each_cycle: (-> {:compile, [Path.t()], [Code.diagnostic(:warning)]}
                           | {:runtime, [{module(), Path.t()}], [Code.diagnostic(:warning)]}),
           long_compilation_threshold: pos_integer(),
@@ -51,7 +52,6 @@ defmodule Kernel.ParallelCompiler do
   @doc """
   Starts a task for parallel compilation.
   """
-  # TODO: Remove me on Elixir 2.0
   @deprecated "Use pmap/2 instead"
   def async(fun) when is_function(fun, 0) do
     {ref, task} = inner_async(fun)
@@ -178,6 +178,11 @@ defmodule Kernel.ParallelCompiler do
 
     * `:each_module` - for each module compiled, invokes the callback passing
       the file, module and the module bytecode
+
+    * `:each_deadlock` (since v1.21.0) - invoked when all files being compiled
+      are waiting on modules that are not available. It returns a list of further
+      files to compile as part of the current cycle. If an empty list is returned,
+      the deadlock is resolved as usual (which may raise)
 
     * `:each_cycle` - invoked after each compilation cycle and should return one
       of the following values:
@@ -356,6 +361,7 @@ defmodule Kernel.ParallelCompiler do
         dest: Keyword.get(options, :dest),
         after_compile: Keyword.get(options, :after_compile, fn -> :ok end),
         each_cycle: Keyword.get(options, :each_cycle, fn -> {:runtime, [], []} end),
+        each_deadlock: Keyword.get(options, :each_deadlock, fn -> [] end),
         each_file: Keyword.get(options, :each_file, fn _, _ -> :ok end) |> each_file(),
         each_long_compilation: Keyword.get(options, :each_long_compilation, fn _file -> :ok end),
         each_module: Keyword.get(options, :each_module, fn _file, _module, _binary -> :ok end),
@@ -410,7 +416,7 @@ defmodule Kernel.ParallelCompiler do
 
       {modules, _} =
         Enum.flat_map_reduce(result, 0, fn
-          {{:module, module}, {binary, _}}, scheduler when is_binary(binary) ->
+          {{:module, module}, {binary, _, _, _}}, scheduler when is_binary(binary) ->
             send(elem(pool_tuple, scheduler), {:write, module, binary})
             {[module], rem(scheduler + 1, pool_size)}
 
@@ -436,7 +442,7 @@ defmodule Kernel.ParallelCompiler do
   end
 
   defp write_module_binaries(result, _output, _state) do
-    for {{:module, module}, {binary, _}} when is_binary(binary) <- result, do: module
+    for {{:module, module}, {binary, _, _, _}} when is_binary(binary) <- result, do: module
   end
 
   defp write_loop(path, timestamp) do
@@ -515,16 +521,29 @@ defmodule Kernel.ParallelCompiler do
   end
 
   # Release waiting processes
-  defp spawn_workers([{pid, found} | t], spawned, waiting, files, result, warnings, errors, state) do
+  defp spawn_workers(
+         [{pid, ref, found} | t],
+         spawned,
+         waiting,
+         files,
+         result,
+         warnings,
+         errors,
+         state
+       ) do
     {files, waiting} =
-      case Map.pop(waiting, pid) do
-        {%{kind: kind, ref: ref, file_pid: file_pid, on: on}, waiting} ->
-          send(pid, {ref, found})
-          {update_timing(files, file_pid, {:waiting, kind, on}), waiting}
+      case waiting do
+        %{^pid => %{kind: kind, ref: ^ref, file_pid: file_pid, on: on, released: released}} ->
+          # If the entry was released on deadlock, the reply has already been
+          # decided and it takes precedence (the module may have been defined
+          # in the meantime if the release had to wait for a free scheduler).
+          send(pid, {ref, released || found})
+          {update_timing(files, file_pid, {:waiting, kind, on}), Map.delete(waiting, pid)}
 
-        {nil, waiting} ->
-          # In case the waiting process died (for example, it was an async process),
-          # it will no longer be on the list. So we need to take it into account here.
+        %{} ->
+          # The process may no longer be waiting on this ref, either because
+          # it died (for example, it was an async process) or because it was
+          # released (for example, on deadlock) and is now waiting on another.
           {files, waiting}
       end
 
@@ -600,16 +619,30 @@ defmodule Kernel.ParallelCompiler do
     end
   end
 
-  # spawned 1, waiting for 1: Release it!
+  # spawned x, waiting for x: we may have more files to compile, otherwise release them
   defp spawn_workers([], spawned, waiting, files, result, warnings, errors, state)
-       when map_size(waiting) == map_size(spawned) and map_size(waiting) == 1 do
-    {pid, _, _iterator} = :maps.next(:maps.iterator(waiting))
-    spawn_workers([{pid, :not_found}], spawned, waiting, files, result, warnings, errors, state)
+       when map_size(waiting) == map_size(spawned) do
+    case state.each_deadlock.() do
+      [] -> release_deadlock(spawned, waiting, files, result, warnings, errors, state)
+      more -> spawn_workers(more, spawned, waiting, files, result, warnings, errors, state)
+    end
+  end
+
+  # No more queue, but spawned and map_size(waiting) do not match
+  defp spawn_workers([], spawned, waiting, files, result, warnings, errors, state) do
+    wait_for_messages([], spawned, waiting, files, result, warnings, errors, state)
+  end
+
+  # spawned 1, waiting for 1: Release it!
+  defp release_deadlock(spawned, waiting, files, result, warnings, errors, state)
+       when map_size(waiting) == 1 do
+    {pid, %{ref: ref}, _iterator} = :maps.next(:maps.iterator(waiting))
+    released = [{pid, ref, :not_found}]
+    release_waiting(released, spawned, waiting, files, result, warnings, errors, state)
   end
 
   # spawned x, waiting for x: POSSIBLE ERROR! Release processes so we get the failures
-  defp spawn_workers([], spawned, waiting, files, result, warnings, errors, state)
-       when map_size(waiting) == map_size(spawned) do
+  defp release_deadlock(spawned, waiting, files, result, warnings, errors, state) do
     # There is potentially a deadlock. We will release modules with
     # the following order:
     #
@@ -638,7 +671,7 @@ defmodule Kernel.ParallelCompiler do
       end)
 
     if deadlocked do
-      spawn_workers(deadlocked, spawned, waiting, files, result, warnings, errors, state)
+      release_waiting(deadlocked, spawned, waiting, files, result, warnings, errors, state)
     else
       return_error(warnings, errors, state, fn ->
         handle_deadlock(waiting, files)
@@ -646,9 +679,15 @@ defmodule Kernel.ParallelCompiler do
     end
   end
 
-  # No more queue, but spawned and map_size(waiting) do not match
-  defp spawn_workers([], spawned, waiting, files, result, warnings, errors, state) do
-    wait_for_messages([], spawned, waiting, files, result, warnings, errors, state)
+  # Record the reply on each waiting entry, so the reply is decided at the
+  # moment the deadlock is resolved and not once the process is scheduled.
+  defp release_waiting(released, spawned, waiting, files, result, warnings, errors, state) do
+    waiting =
+      Enum.reduce(released, waiting, fn {pid, _ref, found}, waiting ->
+        Map.update!(waiting, pid, &%{&1 | released: found})
+      end)
+
+    spawn_workers(released, spawned, waiting, files, result, warnings, errors, state)
   end
 
   defp compile_file(file, path, force_load?, parent) do
@@ -687,7 +726,7 @@ defmodule Kernel.ParallelCompiler do
   end
 
   defp count_modules(result) do
-    Enum.count(result, &match?({{:module, _}, {binary, _}} when is_binary(binary), &1))
+    Enum.count(result, &match?({{:module, _}, {binary, _, _, _}} when is_binary(binary), &1))
   end
 
   defp each_cycle_return({kind, modules, warnings}), do: {kind, modules, warnings}
@@ -709,17 +748,17 @@ defmodule Kernel.ParallelCompiler do
   defp without_definition(waiting_list, files) do
     nilify_empty_or_sort(
       for %{pid: file_pid} <- files,
-          {pid, %{file_pid: ^file_pid, on: on}} <- waiting_list,
+          {pid, %{file_pid: ^file_pid, on: on, ref: ref}} <- waiting_list,
           is_atom(on) and not defining?(on, waiting_list),
-          do: {pid, :not_found}
+          do: {pid, ref, :not_found}
     )
   end
 
   defp deadlocked(waiting_list, type, defining?) do
     nilify_empty_or_sort(
-      for {pid, %{on: on, deadlock: ^type}} <- waiting_list,
+      for {pid, %{on: on, deadlock: ^type, ref: ref}} <- waiting_list,
           is_atom(on) and defining?(on, waiting_list) == defining?,
-          do: {pid, :deadlock}
+          do: {pid, ref, :deadlock}
     )
   end
 
@@ -756,27 +795,42 @@ defmodule Kernel.ParallelCompiler do
 
       {{:module_loaded, module}, _ref, _type, _pid, _reason} ->
         result =
-          Map.update!(result, {:module, module}, fn {binary, _loader} -> {binary, true} end)
+          Map.update!(result, {:module, module}, fn {binary, _loader, file, line} ->
+            {binary, true, file, line}
+          end)
 
         spawn_workers(queue, spawned, waiting, files, result, warnings, errors, state)
 
-      {:module_available, child, ref, file, module, binary, loaded?} ->
+      {:module_available, child, ref, file, line, redefined?, module, binary, loaded?} ->
         state.each_module.(file, module, binary)
         send(child, {ref, :ack})
 
-        {available, load_status} =
+        {available, load_status, warnings} =
           case Map.get(result, {:module, module}) do
-            [_ | _] = pids when loaded? ->
-              {Enum.map(pids, &{&1, :found}), loaded?}
+            [_ | _] = waiters when loaded? ->
+              {for({pid, ref} <- waiters, do: {pid, ref, :found}), loaded?, warnings}
 
             # When compiling files to disk, we only load the module
             # if other modules are waiting for it.
-            [_ | _] = pids ->
-              pid = load_module(module, binary, state.dest)
-              {Enum.map(pids, &{&1, {:loading, pid}}), pid}
+            [_ | _] = waiters ->
+              loader = load_module(module, binary, state.dest)
+              {for({pid, ref} <- waiters, do: {pid, ref, {:loading, loader}}), loader, warnings}
+
+            # Modules defined earlier in this compilation are not necessarily
+            # loaded, so defmodule may not have warned about the redefinition
+            {_binary, _load_status, previous_file, previous_line}
+            when not redefined? ->
+              if Code.get_compiler_option(:ignore_module_conflict) do
+                {[], loaded?, warnings}
+              else
+                warning =
+                  redefinition_warning(module, previous_file, previous_line, file, line)
+
+                {[], loaded?, [warning | warnings]}
+              end
 
             _ ->
-              {[], loaded?}
+              {[], loaded?, warnings}
           end
 
         spawn_workers(
@@ -784,7 +838,7 @@ defmodule Kernel.ParallelCompiler do
           spawned,
           waiting,
           files,
-          Map.put(result, {:module, module}, {binary, load_status}),
+          Map.put(result, {:module, module}, {binary, load_status, file, line}),
           warnings,
           errors,
           state
@@ -817,11 +871,12 @@ defmodule Kernel.ParallelCompiler do
                 position: position,
                 on: on,
                 defining: defining,
-                deadlock: deadlock
+                deadlock: deadlock,
+                released: nil
               })
 
             files = update_timing(files, file_pid, :compiling)
-            result = Map.put(result, {kind, on}, [child_pid | available_or_pending])
+            result = Map.put(result, {kind, on}, [{child_pid, ref} | available_or_pending])
             {waiting, files, result}
           end
 
@@ -896,6 +951,27 @@ defmodule Kernel.ParallelCompiler do
     end
   end
 
+  defp redefinition_warning(module, previous_file, previous_line, file, line) do
+    message =
+      "redefining module #{inspect(module)} " <>
+        "(current version defined in #{Path.relative_to_cwd(previous_file)}:#{previous_line})"
+
+    location = [file: String.to_charlist(Path.relative_to_cwd(file)), line: line]
+    file = Path.absname(file)
+
+    diagnostic = %{
+      severity: :warning,
+      file: file,
+      source: file,
+      position: line,
+      message: message,
+      stacktrace: [{module, :__MODULE__, 0, location}],
+      span: nil
+    }
+
+    :elixir_errors.print_diagnostic(diagnostic, true)
+  end
+
   defp return_error(warnings, errors, state, fun) do
     state.purge_compiler_modules.()
 
@@ -911,7 +987,7 @@ defmodule Kernel.ParallelCompiler do
 
   defp load_pending(kind, module, result, state) do
     case result do
-      %{{:module, ^module} => {binary, load_status}}
+      %{{:module, ^module} => {binary, load_status, file, line}}
       when kind in [:module, :struct] and is_binary(binary) ->
         case load_status do
           true ->
@@ -919,7 +995,7 @@ defmodule Kernel.ParallelCompiler do
 
           false ->
             pid = load_module(module, binary, state.dest)
-            result = Map.put(result, {:module, module}, {binary, pid})
+            result = Map.put(result, {:module, module}, {binary, pid, file, line})
             {{:loading, pid}, result}
 
           pid when is_pid(pid) ->
@@ -961,7 +1037,7 @@ defmodule Kernel.ParallelCompiler do
   defp update_result(result, kind, module, value) do
     available =
       case Map.get(result, {kind, module}) do
-        [_ | _] = pids -> Enum.map(pids, &{&1, :found})
+        [_ | _] = waiters -> for {pid, ref} <- waiters, do: {pid, ref, :found}
         _ -> []
       end
 

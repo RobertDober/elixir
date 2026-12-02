@@ -34,7 +34,11 @@ defmodule ProtocolTest do
 
     @impl true
     defmacro __deriving__(module, options) do
-      struct = Macro.struct!(module, __CALLER__)
+      pairs =
+        for %{field: field, default: default} <- Macro.struct_info!(module, __CALLER__),
+            do: {field, default}
+
+      struct = Map.new([__struct__: module] ++ pairs)
 
       quote do
         defimpl Derivable, for: unquote(module) do
@@ -122,6 +126,27 @@ defmodule ProtocolTest do
 
     # Derived
     assert WithAny.impl_for(%ImplStruct{}) == ProtocolTest.WithAny.ProtocolTest.ImplStruct
+  end
+
+  defprotocol WithAnyNoImpl do
+    @fallback_to_any true
+    def ok(term)
+  end
+
+  defimpl WithAnyNoImpl, for: Integer do
+    def ok(int), do: {:ok, int}
+  end
+
+  test "protocol with fallback to any but no any implementation" do
+    assert WithAnyNoImpl.impl_for(1) == WithAnyNoImpl.Integer
+    assert WithAnyNoImpl.impl_for("foo") == WithAnyNoImpl.Any
+    assert WithAnyNoImpl.impl_for(%NoImplStruct{}) == WithAnyNoImpl.Any
+    assert WithAnyNoImpl.impl_for!("foo") == WithAnyNoImpl.Any
+    assert WithAnyNoImpl.ok(1) == {:ok, 1}
+
+    assert_raise UndefinedFunctionError, ~r"WithAnyNoImpl.Any.ok/1 is undefined", fn ->
+      WithAnyNoImpl.ok("foo")
+    end
   end
 
   test "protocol not implemented" do
@@ -394,6 +419,29 @@ defmodule ProtocolTest do
                end
              end) =~
                "module attribute @derive was set after defstruct, all @derive calls must come before defstruct"
+    end
+
+    test "when defining __deriving__/3 in the Any implementation" do
+      defprotocol LegacyDerivable do
+        def ok(term)
+      end
+
+      assert capture_io(:stderr, fn ->
+               defimpl LegacyDerivable, for: Any do
+                 defmacro __deriving__(module, struct, options) do
+                   quote do
+                     defimpl LegacyDerivable, for: unquote(module) do
+                       def ok(arg),
+                         do: {:ok, arg, unquote(Macro.escape(struct)), unquote(options)}
+                     end
+                   end
+                 end
+
+                 def ok(arg), do: {:ok, arg}
+               end
+             end) =~
+               "defining __deriving__/3 in ProtocolTest.LegacyDerivable.Any is deprecated, " <>
+                 "ProtocolTest.LegacyDerivable must define the __deriving__/2 macro instead"
     end
 
     test "when deriving with no struct" do

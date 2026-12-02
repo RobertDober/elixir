@@ -82,6 +82,7 @@ defmodule Module.ParallelChecker do
   defp spawn_checker(ref, pid, checker, table, module, module_tuple, log?) do
     spawn(fn ->
       mon_ref = Process.monitor(pid)
+      checker_ref = Process.monitor(checker)
 
       receive do
         {^ref, :check, profile} ->
@@ -94,6 +95,9 @@ defmodule Module.ParallelChecker do
 
         {:DOWN, ^mon_ref, _, _, _} ->
           :ok
+
+        {:DOWN, ^checker_ref, _, _, _} ->
+          :ok
       end
     end)
   end
@@ -104,6 +108,7 @@ defmodule Module.ParallelChecker do
     spawned =
       spawn(fn ->
         mon_ref = Process.monitor(pid)
+        checker_ref = Process.monitor(checker)
 
         receive do
           {^ref, :cache} ->
@@ -134,6 +139,9 @@ defmodule Module.ParallelChecker do
             end
 
           {:DOWN, ^mon_ref, _, _, _} ->
+            :ok
+
+          {:DOWN, ^checker_ref, _, _, _} ->
             :ok
         end
       end)
@@ -312,7 +320,7 @@ defmodule Module.ParallelChecker do
       after_verify: after_verify
     } = module_map
 
-    # TODO: Match on anno directly in Elixir v1.22+
+    # We match on both anno and line so we can load beams compiled by older Elixir versions
     line =
       case module_map do
         %{anno: anno} -> :erl_anno.line(anno)
@@ -352,19 +360,25 @@ defmodule Module.ParallelChecker do
   defp group_diagnostics(triplets) do
     {ungrouped, grouped} =
       Enum.reduce(triplets, {[], %{}}, fn {module, term, location}, {ungrouped, grouped} ->
-        %{message: _} = diagnostic = module.format_diagnostic(term)
+        diagnostic = module.format_diagnostic(term)
 
-        if Map.get(diagnostic, :group, false) do
-          locations = MapSet.new([location])
+        cond do
+          # Diagnostics may be skipped when already reported by another one
+          diagnostic == nil ->
+            {ungrouped, grouped}
 
-          grouped =
-            Map.update(grouped, term, {locations, diagnostic}, fn
-              {locations, diagnostic} -> {MapSet.put(locations, location), diagnostic}
-            end)
+          Map.get(diagnostic, :group, false) ->
+            locations = MapSet.new([location])
 
-          {ungrouped, grouped}
-        else
-          {[{[location], diagnostic} | ungrouped], grouped}
+            grouped =
+              Map.update(grouped, term, {locations, diagnostic}, fn
+                {locations, diagnostic} -> {MapSet.put(locations, location), diagnostic}
+              end)
+
+            {ungrouped, grouped}
+
+          true ->
+            {[{[location], diagnostic} | ungrouped], grouped}
         end
       end)
 
@@ -550,8 +564,8 @@ defmodule Module.ParallelChecker do
 
   def init(options) do
     table = :ets.new(__MODULE__, [:set, :public, {:read_concurrency, true}])
-    :proc_lib.init_ack({:ok, {self(), table}})
-
+    # Mark the modules to infer from before replying, so that
+    # fetch_export/5 does not find them missing.
     case :elixir_config.get(:infer_signatures) do
       false ->
         false
@@ -570,6 +584,8 @@ defmodule Module.ParallelChecker do
           end
         end
     end
+
+    :proc_lib.init_ack({:ok, {self(), table}})
 
     schedulers =
       Keyword.get_lazy(options, :max_concurrency, fn ->

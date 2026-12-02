@@ -1611,7 +1611,7 @@ defmodule Module.Types.DescrTest do
       assert fun_apply_or_none(none(), [integer()]) == :badfun
 
       assert fun_apply_or_none(fun([integer(), integer()], atom()), [integer()]) ==
-               {:badarity, [2]}
+               {:badarity, :positive, [2]}
     end
   end
 
@@ -1619,71 +1619,106 @@ defmodule Module.Types.DescrTest do
     defp none_fun(arity), do: %{fun: {:union, %{arity => :bdd_top}}}
 
     test "non funs" do
-      assert fun_apply(term(), [integer()]) == :badfun
-      assert fun_apply(integer(), [integer()]) == :badfun
-      assert fun_apply(none(), [integer()]) == :badfun
-      assert fun_apply(opt_union(integer(), none_fun(1)), [integer()]) == :badfun
-      assert fun_apply(opt_union(integer(), fun([integer()], atom())), [integer()]) == :badfun
-      assert fun_apply(opt_union(integer(), dynamic()), [integer()]) == :badfun
+      assert fun_apply(term(), [integer()], false) == :badfun
+      assert fun_apply(integer(), [integer()], false) == :badfun
+      assert fun_apply(none(), [integer()], false) == :badfun
+      assert fun_apply(opt_union(integer(), none_fun(1)), [integer()], false) == :badfun
+
+      assert fun_apply(opt_union(integer(), fun([integer()], atom())), [integer()], false) ==
+               :badfun
+
+      assert fun_apply(opt_union(integer(), dynamic()), [integer()], false) == :badfun
     end
 
     test "static" do
       # Full static
-      assert fun_apply(fun(), [integer()]) == {:badarg, [none()], false}
+      assert fun_apply(fun(), [integer()], false) == {:badarity, :negative, []}
 
-      assert fun_apply(opt_difference(fun(), none_fun(2)), [integer()]) ==
-               {:badarg, [none()], false}
+      assert fun_apply(opt_difference(fun(), none_fun(2)), [integer()], false) ==
+               {:badarity, :negative, [2]}
+
+      # Negation forms hold every function of the arities they do not mention
+      int_to_int = fun([integer()], integer())
+      neg_fun = opt_difference(fun(), opt_difference(none_fun(1), int_to_int))
+      assert subtype?(none_fun(2), neg_fun)
+      assert fun_apply(neg_fun, [integer()], false) == {:badarity, :negative, []}
+
+      # Negation forms without the applied arity are still functions
+      no_arity_1 = opt_difference(fun(), none_fun(1))
+      refute empty?(no_arity_1)
+      assert fun_apply(no_arity_1, [integer()], false) == {:badarity, :negative, [1]}
+      assert fun_apply(dynamic(no_arity_1), [integer()], false) == {:badarity, :negative, [1]}
+
+      assert fun_apply(opt_union(no_arity_1, dynamic(int_to_int)), [integer()], false) ==
+               {:badarity, :negative, [1]}
+
+      no_arity_1_and_2 = opt_difference(no_arity_1, none_fun(2))
+      assert fun_apply(no_arity_1_and_2, [integer()], false) == {:badarity, :negative, [1, 2]}
 
       # Basic function application scenarios
-      assert fun_apply(fun([integer()], atom()), [integer()]) == {:ok, atom()}
-      assert fun_apply(fun([integer()], atom()), [float()]) == {:badarg, [integer()], false}
-      assert fun_apply(fun([integer()], atom()), [term()]) == {:badarg, [integer()], false}
+      assert fun_apply(fun([integer()], atom()), [integer()], false) == {:ok, atom()}
+
+      assert fun_apply(fun([integer()], atom()), [float()], false) ==
+               {:badarg, [integer()], false}
+
+      assert fun_apply(fun([integer()], atom()), [term()], false) == {:badarg, [integer()], false}
 
       # Union argument type: domain is int | float
-      assert fun_apply(fun([opt_union(integer(), float())], atom()), [integer()]) == {:ok, atom()}
-      assert fun_apply(fun([opt_union(integer(), float())], atom()), [float()]) == {:ok, atom()}
+      assert fun_apply(fun([opt_union(integer(), float())], atom()), [integer()], false) ==
+               {:ok, atom()}
 
-      assert fun_apply(fun([opt_union(integer(), float())], atom()), [atom()]) ==
+      assert fun_apply(fun([opt_union(integer(), float())], atom()), [float()], false) ==
+               {:ok, atom()}
+
+      assert fun_apply(fun([opt_union(integer(), float())], atom()), [atom()], false) ==
                {:badarg, [opt_union(integer(), float())], false}
 
       # 2-arity function
-      assert fun_apply(fun([integer(), atom()], binary()), [integer(), atom()]) == {:ok, binary()}
+      assert fun_apply(fun([integer(), atom()], binary()), [integer(), atom()], false) ==
+               {:ok, binary()}
 
-      assert fun_apply(fun([integer(), atom()], binary()), [boolean(), atom()]) ==
+      assert fun_apply(fun([integer(), atom()], binary()), [boolean(), atom()], false) ==
                {:badarg, [integer(), atom()], false}
 
       # Return types
-      assert fun_apply(fun([integer()], none()), [integer()]) == {:ok, none()}
-      assert fun_apply(fun([integer()], term()), [integer()]) == {:ok, term()}
+      assert fun_apply(fun([integer()], none()), [integer()], false) == {:ok, none()}
+      assert fun_apply(fun([integer()], term()), [integer()], false) == {:ok, term()}
 
       # Dynamic args
-      assert fun_apply(fun([term()], term()), [dynamic()]) == {:ok, term()}
+      assert fun_apply(fun([term()], term()), [dynamic()], false) == {:ok, dynamic()}
+      assert fun_apply(fun([term()], term()), [dynamic()], true) == {:ok, term()}
 
-      assert fun_apply(fun([integer()], atom()), [dynamic(integer())])
+      assert fun_apply(fun([integer()], atom()), [dynamic(integer())], false) ==
+               {:ok, dynamic(atom())}
+
+      assert fun_apply(fun([integer()], atom()), [dynamic(integer())], true)
              |> elem(1)
              |> equal?(atom())
 
-      assert fun_apply(fun([integer()], atom()), [dynamic(float())]) ==
+      assert fun_apply(fun([integer()], atom()), [dynamic(float())], false) ==
                {:badarg, [integer()], false}
 
-      assert fun_apply(fun([integer()], atom()), [dynamic(term())]) == {:ok, dynamic()}
+      assert fun_apply(fun([integer()], atom()), [dynamic(term())], false) == {:ok, dynamic()}
 
       # Arity mismatches
-      assert fun_apply(fun([integer()], integer()), [term(), term()]) == {:badarity, [1]}
-      assert fun_apply(fun([integer(), atom()], boolean()), [integer()]) == {:badarity, [2]}
+      assert fun_apply(fun([integer()], integer()), [term(), term()], false) ==
+               {:badarity, :positive, [1]}
+
+      assert fun_apply(fun([integer(), atom()], boolean()), [integer()], false) ==
+               {:badarity, :positive, [2]}
 
       # Union of two different arities: always badarity regardless of which arity is called
       fun_mixed = opt_union(fun([integer()], integer()), fun([integer(), atom()], boolean()))
-      assert fun_apply(fun_mixed, [integer()]) == {:badarity, [1, 2]}
-      assert fun_apply(fun_mixed, [integer(), atom()]) == {:badarity, [2, 1]}
+      assert fun_apply(fun_mixed, [integer()], false) == {:badarity, :positive, [1, 2]}
+      assert fun_apply(fun_mixed, [integer(), atom()], false) == {:badarity, :positive, [2, 1]}
 
       # A function that is empty at the called arity is :badfun, not a
-      # self-contradictory {:badarity, [called_arity]}.
+      # self-contradictory {:badarity, :positive, [called_arity]}.
       empty_fun =
         opt_difference(fun([opt_union(integer(), float())], atom()), fun([integer()], atom()))
 
       assert empty?(empty_fun)
-      assert fun_apply(empty_fun, [integer()]) == :badfun
+      assert fun_apply(empty_fun, [integer()], false) == :badfun
 
       # When the function is empty at the called arity but usable at another, the
       # badarity must list only the *other* arity, never the (empty) called one.
@@ -1695,9 +1730,8 @@ defmodule Module.Types.DescrTest do
       assert equal?(usable_at_2, fun([integer(), atom()], boolean()))
 
       # Congruent with the normalized form, and excludes the empty arity 1.
-      assert fun_apply(usable_at_2, [integer()]) == {:badarity, [2]}
-      assert fun_apply(fun([integer(), atom()], boolean()), [integer()]) == {:badarity, [2]}
-      assert fun_apply(usable_at_2, [integer(), atom()]) == {:ok, boolean()}
+      assert fun_apply(usable_at_2, [integer()], false) == {:badarity, :positive, [2]}
+      assert fun_apply(usable_at_2, [integer(), atom()], false) == {:ok, boolean()}
 
       # A function that is empty at *every* arity is :badfun at any arity, even
       # when other (also empty) arity entries are structurally present. An empty
@@ -1710,13 +1744,13 @@ defmodule Module.Types.DescrTest do
       empty_both = opt_union(empty_at_1, empty_at_2)
 
       assert empty?(empty_both)
-      assert fun_apply(empty_both, [integer()]) == :badfun
-      assert fun_apply(empty_both, [integer(), atom()]) == :badfun
+      assert fun_apply(empty_both, [integer()], false) == :badfun
+      assert fun_apply(empty_both, [integer(), atom()], false) == :badfun
 
       # Same when the called arity has no entry at all and the only entries
       # present are empty ones.
-      assert fun_apply(empty_at_2, [integer()]) == :badfun
-      assert fun_apply(dynamic(empty_at_2), [integer()]) == :badfun
+      assert fun_apply(empty_at_2, [integer()], false) == :badfun
+      assert fun_apply(dynamic(empty_at_2), [integer()], false) == :badfun
 
       # An empty static arity must not shadow a live dynamic one: `live_at_2` is
       # semantically equal to its dynamic arity-2 part, so applying it to two
@@ -1724,28 +1758,43 @@ defmodule Module.Types.DescrTest do
       live_at_2 = opt_union(empty_at_1, dynamic(fun([integer(), atom()], boolean())))
 
       assert equal?(live_at_2, dynamic(fun([integer(), atom()], boolean())))
-      assert fun_apply(live_at_2, [integer(), atom()]) == {:ok, dynamic(boolean())}
-      assert fun_apply(live_at_2, [integer()]) == {:badarity, [2]}
+      assert fun_apply(live_at_2, [integer(), atom()], false) == {:ok, dynamic(boolean())}
+      assert fun_apply(live_at_2, [integer()], false) == {:badarity, :positive, [2]}
+
+      # Lines without positive arrows are applied as the top arrow of their arity,
+      # which accepts the empty list of arguments but nothing at higher arities.
+      not_int_0 = opt_difference(none_fun(0), fun([], integer()))
+      assert fun_apply(not_int_0, [], false) == {:ok, term()}
+      assert fun_apply(opt_union(fun([], atom()), not_int_0), [], false) == {:ok, term()}
+
+      not_int_1 = opt_difference(none_fun(1), fun([integer()], integer()))
+      assert {:badarg, _, false} = fun_apply(not_int_1, [integer()], false)
 
       # Function intersection tests (no overlap)
       fun0 = opt_intersection(fun([integer()], atom()), fun([float()], binary()))
-      assert fun_apply(fun0, [integer()]) == {:ok, atom()}
-      assert fun_apply(fun0, [float()]) == {:ok, binary()}
-      assert fun_apply(fun0, [number()]) == {:ok, opt_union(atom(), binary())}
+      assert fun_apply(fun0, [integer()], false) == {:ok, atom()}
+      assert fun_apply(fun0, [float()], false) == {:ok, binary()}
+      assert fun_apply(fun0, [number()], false) == {:ok, opt_union(atom(), binary())}
 
-      assert fun_apply(fun0, [dynamic(integer())]) |> elem(1) |> equal?(atom())
-      assert fun_apply(fun0, [dynamic(float())]) |> elem(1) |> equal?(binary())
+      assert fun_apply(fun0, [dynamic(integer())], false) == {:ok, dynamic(atom())}
+      assert fun_apply(fun0, [dynamic(float())], false) == {:ok, dynamic(binary())}
 
-      assert fun_apply(fun0, [dynamic(number())])
+      assert fun_apply(fun0, [dynamic(number())], false) ==
+               {:ok, dynamic(opt_union(atom(), binary()))}
+
+      assert fun_apply(fun0, [dynamic(integer())], true) |> elem(1) |> equal?(atom())
+      assert fun_apply(fun0, [dynamic(float())], true) |> elem(1) |> equal?(binary())
+
+      assert fun_apply(fun0, [dynamic(number())], true)
              |> elem(1)
              |> equal?(opt_union(atom(), binary()))
 
-      assert fun_apply(fun0, [dynamic()]) == {:ok, dynamic()}
+      assert fun_apply(fun0, [dynamic()], false) == {:ok, dynamic()}
 
       # Function intersection tests (overlap)
       fun1 = opt_intersection(fun([integer()], atom()), fun([number()], term()))
-      assert fun_apply(fun1, [integer()]) == {:ok, atom()}
-      assert fun_apply(fun1, [float()]) == {:ok, term()}
+      assert fun_apply(fun1, [integer()], false) == {:ok, atom()}
+      assert fun_apply(fun1, [float()], false) == {:ok, term()}
 
       # Function intersection with unions
       fun2 =
@@ -1754,71 +1803,255 @@ defmodule Module.Types.DescrTest do
           fun([opt_union(integer(), pid())], atom())
         )
 
-      assert fun_apply(fun2, [integer()]) == {:ok, atom()}
-      assert fun_apply(fun2, [atom()]) == {:ok, term()}
-      assert fun_apply(fun2, [pid()]) == {:ok, atom()}
+      assert fun_apply(fun2, [integer()], false) == {:ok, atom()}
+      assert fun_apply(fun2, [atom()], false) == {:ok, term()}
+      assert fun_apply(fun2, [pid()], false) == {:ok, atom()}
 
       # Function intersection with same domain, different codomains
       assert fun([integer()], term())
              |> opt_intersection(fun([integer()], atom()))
-             |> fun_apply([integer()]) == {:ok, atom()}
+             |> fun_apply([integer()], false) == {:ok, atom()}
 
       # Function intersection with singleton atoms
       fun3 =
         opt_intersection(fun([atom([:ok])], atom([:success])), fun([atom([:ok])], atom([:done])))
 
-      assert fun_apply(fun3, [atom([:ok])]) == {:ok, none()}
+      assert fun_apply(fun3, [atom([:ok])], false) == {:ok, none()}
+    end
+
+    test "static with many disjoint arrows" do
+      # Arrows disjoint from the input must not double the paths explored
+      fun =
+        Enum.reduce(1..40, fun([integer()], atom([:int])), fn i, acc ->
+          opt_intersection(acc, fun([atom([:"a#{i}"])], atom([:"r#{i}"])))
+        end)
+
+      assert fun_apply(fun, [integer()], false) == {:ok, atom([:int])}
+      assert fun_apply(fun, [atom([:a1])], false) == {:ok, atom([:r1])}
+
+      assert fun_apply(fun, [opt_union(integer(), atom([:a1, :a2]))], false) ==
+               {:ok, atom([:int, :r1, :r2])}
+    end
+
+    test "static with many overlapping arrows" do
+      # Refining returns already in the result must not explore more paths
+      atoms = for i <- 1..40, do: :"a#{i}"
+
+      fun =
+        atoms
+        |> Enum.map(&fun([atom([&1])], atom([:ok])))
+        |> Enum.reduce(&opt_intersection/2)
+
+      assert fun_apply(fun, [atom(atoms)], false) == {:ok, atom([:ok])}
+      assert fun_apply(fun, [atom([:a1, :a2])], false) == {:ok, atom([:ok])}
+    end
+
+    test "static with overloaded arrows" do
+      # Andrew Kent's overloaded plus over Typed Racket's numeric tower,
+      # where each disjoint base type is encoded as an atom
+      pos_byte = [:one, :byte_gt1]
+      byte = [:zero | pos_byte]
+      pos_index = pos_byte ++ [:pos_index_not_byte]
+      index = [:zero | pos_index]
+      nonneg_fixnum = index ++ [:pos_fixnum_not_index]
+      neg_fixnum = [:neg_fixnum]
+      nonpos_fixnum = [:zero | neg_fixnum]
+      fixnum = nonneg_fixnum ++ neg_fixnum
+      integer = fixnum ++ [:pos_bignum, :neg_bignum]
+      rational = integer ++ [:pos_rat, :neg_rat]
+      float = [:float_pos, :float_neg, :float_pzero, :float_nzero, :float_nan]
+      single_float = [:sfloat_pos, :sfloat_neg, :sfloat_pzero, :sfloat_nzero, :sfloat_nan]
+      real = rational ++ float ++ single_float
+
+      pos_real =
+        pos_index ++ [:pos_fixnum_not_index, :pos_bignum, :pos_rat, :float_pos, :sfloat_pos]
+
+      neg_real = [:neg_fixnum, :neg_bignum, :neg_rat, :float_neg, :sfloat_neg]
+      zeros = [:zero, :float_pzero, :float_nzero, :sfloat_pzero, :sfloat_nzero]
+      nonneg_real = zeros ++ pos_real
+      nonpos_real = zeros ++ neg_real
+      exact_number = rational ++ [:exact_complex]
+      float_complex = [:float_complex]
+      single_float_complex = [:sfloat_complex]
+      inexact_complex = float_complex ++ single_float_complex
+      number = real ++ [:exact_complex] ++ inexact_complex
+      rational_or_single_float = rational ++ single_float
+
+      arrows = [
+        {[byte, byte], index},
+        {[index, index], nonneg_fixnum},
+        {[neg_fixnum, [:one]], nonpos_fixnum},
+        {[[:one], neg_fixnum], nonpos_fixnum},
+        {[nonpos_fixnum, nonneg_fixnum], fixnum},
+        {[nonneg_fixnum, nonpos_fixnum], fixnum},
+        {[integer, integer], integer},
+        {[float, real], float},
+        {[real, float], float},
+        {[single_float, rational_or_single_float], single_float},
+        {[rational_or_single_float, single_float], single_float},
+        {[pos_real, nonneg_real], pos_real},
+        {[nonneg_real, pos_real], pos_real},
+        {[neg_real, nonpos_real], neg_real},
+        {[nonpos_real, neg_real], neg_real},
+        {[nonneg_real, nonneg_real], nonneg_real},
+        {[nonpos_real, nonpos_real], nonpos_real},
+        {[real, real], real},
+        {[exact_number, exact_number], exact_number},
+        {[float_complex, number], float_complex},
+        {[number, float_complex], float_complex},
+        {[float, inexact_complex], float_complex},
+        {[inexact_complex, float], float_complex},
+        {[single_float_complex, rational_or_single_float ++ single_float_complex],
+         single_float_complex},
+        {[rational_or_single_float ++ single_float_complex, single_float_complex],
+         single_float_complex},
+        {[number, number], number}
+      ]
+
+      plus =
+        arrows
+        |> Enum.map(fn {args, return} -> fun(Enum.map(args, &atom/1), atom(return)) end)
+        |> Enum.reduce(&opt_intersection/2)
+
+      apply_plus = fn left, right ->
+        {:ok, result} = fun_apply(plus, [atom(left), atom(right)], false)
+        result
+      end
+
+      assert equal?(apply_plus.(pos_byte, pos_byte), atom(pos_index))
+      assert equal?(apply_plus.(float, integer), atom(float))
+      assert equal?(apply_plus.(integer, integer), atom(integer))
+      assert equal?(apply_plus.(real, real), atom(real))
+
+      assert subtype?(plus, fun([atom(pos_byte), atom(pos_byte)], atom(pos_index)))
+      refute subtype?(plus, fun([atom(pos_byte), atom(pos_byte)], atom(pos_byte)))
     end
 
     test "static with dynamic signature" do
-      assert fun_apply(fun([dynamic()], term()), [dynamic()]) == {:ok, term()}
-      assert fun_apply(fun([integer()], dynamic()), [integer()]) == {:ok, dynamic()}
+      assert fun_apply(fun([dynamic()], term()), [dynamic()], false) == {:ok, dynamic()}
+      assert fun_apply(fun([dynamic()], term()), [dynamic()], true) == {:ok, term()}
+      assert fun_apply(fun([integer()], dynamic()), [integer()], false) == {:ok, dynamic()}
 
-      assert fun_apply(fun([dynamic()], integer()), [dynamic()]) ==
+      assert fun_apply(fun([dynamic()], integer()), [dynamic()], false) == {:ok, dynamic()}
+
+      assert fun_apply(fun([dynamic()], integer()), [dynamic()], true) ==
                {:ok, opt_union(integer(), dynamic())}
 
-      assert fun_apply(fun([dynamic(), atom()], float()), [dynamic(), atom()]) ==
+      assert fun_apply(fun([dynamic(), atom()], float()), [dynamic(), atom()], false) ==
+               {:ok, dynamic()}
+
+      assert fun_apply(fun([dynamic(), atom()], float()), [dynamic(), atom()], true) ==
                {:ok, opt_union(float(), dynamic())}
 
       fun = fun([dynamic(integer())], atom())
-      assert fun_apply(fun, [dynamic(integer())]) == {:ok, opt_union(atom(), dynamic())}
-      assert fun_apply(fun, [dynamic(number())]) == {:ok, dynamic()}
-      assert fun_apply(fun, [integer()]) == {:ok, dynamic()}
-      assert fun_apply(fun, [float()]) == {:badarg, [dynamic(integer())], false}
+      assert fun_apply(fun, [dynamic(integer())], false) == {:ok, dynamic()}
+      assert fun_apply(fun, [dynamic(integer())], true) == {:ok, opt_union(atom(), dynamic())}
+      assert fun_apply(fun, [dynamic(number())], false) == {:ok, dynamic()}
+      assert fun_apply(fun, [integer()], false) == {:ok, opt_union(atom(), dynamic())}
+      assert fun_apply(fun, [float()], false) == {:badarg, [dynamic(integer())], false}
+    end
+
+    # left is at least as precise as right if every materialization of
+    # left is also a materialization of right
+    defp precise?(left, right) do
+      subtype?(lower_bound(right), lower_bound(left)) and
+        subtype?(upper_bound(left), upper_bound(right))
+    end
+
+    test "empty arguments to the dynamic top function" do
+      f = dynamic(fun())
+
+      empty =
+        bare_intersection(fun([integer()], integer()), opt_negation(fun([integer()], term())))
+
+      assert fun_apply(f, [none()], false) == {:badarg, [none()], true}
+      assert fun_apply(bare_union(empty, f), [none()], false) == {:badarg, [none()], true}
+
+      assert fun_apply(dynamic(bare_difference(fun(), empty)), [none()], false) ==
+               {:badarg, [none()], true}
+
+      # Non-empty arguments still give dynamic()
+      assert fun_apply(f, [integer()], false) == {:ok, dynamic()}
+      assert fun_apply(bare_union(empty, f), [integer()], false) == {:ok, dynamic()}
+    end
+
+    test "is monotone in the precision of the function" do
+      arg = opt_union(integer(), dynamic())
+      precise = fun([integer()], integer())
+
+      imprecise =
+        opt_union(
+          opt_intersection(fun([integer()], integer()), fun([term()], term())),
+          dynamic(fun([integer()], integer()))
+        )
+
+      assert precise?(precise, imprecise)
+      assert {:ok, precise_result} = fun_apply(precise, [arg], false)
+      assert {:ok, imprecise_result} = fun_apply(imprecise, [arg], false)
+      assert precise?(precise_result, imprecise_result)
+      assert precise_result == opt_union(integer(), dynamic())
+    end
+
+    test "is monotone in the precision of the argument" do
+      fun = fun([dynamic(integer())], atom())
+      assert {:ok, precise} = fun_apply(fun, [integer()], false)
+      assert {:ok, imprecise} = fun_apply(fun, [dynamic(integer())], false)
+      assert precise?(precise, imprecise)
+
+      fun = opt_union(fun([term()], atom([:a])), dynamic(fun([opt_negation(integer())], term())))
+      assert {:ok, precise} = fun_apply(fun, [integer()], false)
+      assert {:ok, imprecise} = fun_apply(fun, [dynamic(integer())], false)
+      assert precise?(precise, imprecise)
+      assert {:ok, imprecise} = fun_apply(fun, [dynamic()], false)
+      assert precise?(precise, imprecise)
+
+      fun = opt_intersection(fun([integer()], atom([:a])), fun([term()], atom([:a, :b])))
+      assert {:ok, precise} = fun_apply(fun, [integer()], false)
+      assert {:ok, imprecise} = fun_apply(fun, [dynamic(integer())], false)
+      assert precise?(precise, imprecise)
+      assert {:ok, imprecise} = fun_apply(fun, [dynamic()], false)
+      assert precise?(precise, imprecise)
     end
 
     defp dynamic_fun(args, return), do: dynamic(fun(args, return))
 
     test "dynamic" do
       # Full dynamic
-      assert fun_apply(dynamic(), [integer()]) == {:ok, dynamic()}
-      assert fun_apply(dynamic(none_fun(1)), [integer()]) == {:ok, dynamic()}
-      assert fun_apply(opt_difference(dynamic(), none_fun(2)), [integer()]) == {:ok, dynamic()}
+      assert fun_apply(dynamic(), [integer()], false) == {:ok, dynamic()}
+      assert fun_apply(dynamic(none_fun(1)), [integer()], false) == {:ok, dynamic()}
+
+      assert fun_apply(opt_difference(dynamic(), none_fun(2)), [integer()], false) ==
+               {:ok, dynamic()}
 
       # Basic function application scenarios
-      assert fun_apply(dynamic_fun([integer()], atom()), [integer()]) == {:ok, dynamic(atom())}
-      assert fun_apply(dynamic_fun([integer()], atom()), [float()]) == {:ok, dynamic()}
-      assert fun_apply(dynamic_fun([integer()], atom()), [term()]) == {:ok, dynamic()}
-      assert fun_apply(dynamic_fun([integer()], none()), [integer()]) == {:ok, dynamic(none())}
+      assert fun_apply(dynamic_fun([integer()], atom()), [integer()], false) ==
+               {:ok, dynamic(atom())}
 
-      assert fun_apply(dynamic(fun([integer()], integer())), [none()]) ==
+      assert fun_apply(dynamic_fun([integer()], atom()), [float()], false) == {:ok, dynamic()}
+      assert fun_apply(dynamic_fun([integer()], atom()), [term()], false) == {:ok, dynamic()}
+
+      assert fun_apply(dynamic_fun([integer()], none()), [integer()], false) ==
+               {:ok, dynamic(none())}
+
+      assert fun_apply(dynamic(fun([integer()], integer())), [none()], false) ==
                {:badarg, [none()], true}
 
-      assert fun_apply(dynamic_fun([integer()], term()), [integer()]) == {:ok, dynamic()}
+      assert fun_apply(dynamic_fun([integer()], term()), [integer()], false) == {:ok, dynamic()}
 
       # Dynamic return and dynamic args
-      assert fun_apply(dynamic_fun([term()], term()), [dynamic()]) == {:ok, dynamic()}
+      assert fun_apply(dynamic_fun([term()], term()), [dynamic()], false) == {:ok, dynamic()}
 
       fun = dynamic_fun([integer()], binary())
-      assert fun_apply(fun, [integer()]) == {:ok, dynamic(binary())}
-      assert fun_apply(fun, [dynamic(integer())]) == {:ok, dynamic(binary())}
-      assert fun_apply(fun, [dynamic(atom())]) == {:ok, dynamic()}
+      assert fun_apply(fun, [integer()], false) == {:ok, dynamic(binary())}
+      assert fun_apply(fun, [dynamic(integer())], false) == {:ok, dynamic(binary())}
+      assert fun_apply(fun, [dynamic(atom())], false) == {:ok, dynamic()}
 
       # Arity mismatches
-      assert fun_apply(dynamic_fun([integer()], integer()), [term(), term()]) == {:badarity, [1]}
+      assert fun_apply(dynamic_fun([integer()], integer()), [term(), term()], false) ==
+               {:badarity, :positive, [1]}
 
-      assert fun_apply(dynamic_fun([integer(), atom()], boolean()), [integer()]) ==
-               {:badarity, [2]}
+      assert fun_apply(dynamic_fun([integer(), atom()], boolean()), [integer()], false) ==
+               {:badarity, :positive, [2]}
 
       # Union of two dynamic functions with different arities: the call may succeed,
       # so we pick the matching-arity arrows and wrap in dynamic().
@@ -1829,33 +2062,37 @@ defmodule Module.Types.DescrTest do
         )
 
       # picks arity-1 arrows → dynamic(integer())
-      assert fun_apply(fun_dyn_mixed, [integer()]) == {:ok, dynamic(integer())}
+      assert fun_apply(fun_dyn_mixed, [integer()], false) == {:ok, dynamic(integer())}
       # picks arity-2 arrows → dynamic(boolean())
-      assert fun_apply(fun_dyn_mixed, [integer(), atom()]) == {:ok, dynamic(boolean())}
+      assert fun_apply(fun_dyn_mixed, [integer(), atom()], false) == {:ok, dynamic(boolean())}
       # no matching arity → badarity (no dynamic escape here)
-      assert fun_apply(fun_dyn_mixed, [integer(), atom(), float()]) == {:badarity, [1, 2]}
+      assert fun_apply(fun_dyn_mixed, [integer(), atom(), float()], false) ==
+               {:badarity, :positive, [1, 2]}
+
       # arg outside arity-1 domain but dynamic-compatible → dynamic()
-      assert fun_apply(fun_dyn_mixed, [atom()]) == {:ok, dynamic()}
+      assert fun_apply(fun_dyn_mixed, [atom()], false) == {:ok, dynamic()}
 
       # Function intersection tests
       fun0 = opt_intersection(dynamic_fun([integer()], atom()), dynamic_fun([float()], binary()))
-      assert fun_apply(fun0, [integer()]) == {:ok, dynamic(atom())}
-      assert fun_apply(fun0, [float()]) == {:ok, dynamic(binary())}
-      assert fun_apply(fun0, [dynamic(integer())]) == {:ok, dynamic(atom())}
-      assert fun_apply(fun0, [dynamic(float())]) == {:ok, dynamic(binary())}
-      assert fun_apply(fun0, [dynamic(number())]) == {:ok, dynamic(opt_union(binary(), atom()))}
+      assert fun_apply(fun0, [integer()], false) == {:ok, dynamic(atom())}
+      assert fun_apply(fun0, [float()], false) == {:ok, dynamic(binary())}
+      assert fun_apply(fun0, [dynamic(integer())], false) == {:ok, dynamic(atom())}
+      assert fun_apply(fun0, [dynamic(float())], false) == {:ok, dynamic(binary())}
+
+      assert fun_apply(fun0, [dynamic(number())], false) ==
+               {:ok, dynamic(opt_union(binary(), atom()))}
 
       # Function intersection with subset domain
       fun1 = opt_intersection(dynamic_fun([integer()], atom()), dynamic_fun([number()], term()))
-      assert fun_apply(fun1, [integer()]) == {:ok, dynamic(atom())}
-      assert fun_apply(fun1, [float()]) == {:ok, dynamic()}
-      assert fun_apply(fun1, [dynamic(integer())]) == {:ok, dynamic(atom())}
-      assert fun_apply(fun1, [dynamic(float())]) == {:ok, dynamic()}
+      assert fun_apply(fun1, [integer()], false) == {:ok, dynamic(atom())}
+      assert fun_apply(fun1, [float()], false) == {:ok, dynamic()}
+      assert fun_apply(fun1, [dynamic(integer())], false) == {:ok, dynamic(atom())}
+      assert fun_apply(fun1, [dynamic(float())], false) == {:ok, dynamic()}
 
       # Function intersection with same domain, different codomains
       assert dynamic_fun([integer()], term())
              |> opt_intersection(dynamic_fun([integer()], atom()))
-             |> fun_apply([integer()]) == {:ok, dynamic(atom())}
+             |> fun_apply([integer()], false) == {:ok, dynamic(atom())}
 
       # Function intersection with overlapping domains
       fun2 =
@@ -1864,13 +2101,13 @@ defmodule Module.Types.DescrTest do
           dynamic_fun([opt_union(integer(), pid())], atom())
         )
 
-      assert fun_apply(fun2, [integer()]) == {:ok, dynamic(atom())}
-      assert fun_apply(fun2, [atom()]) == {:ok, dynamic()}
-      assert fun_apply(fun2, [pid()]) |> elem(1) |> equal?(dynamic(atom()))
+      assert fun_apply(fun2, [integer()], false) == {:ok, dynamic(atom())}
+      assert fun_apply(fun2, [atom()], false) == {:ok, dynamic()}
+      assert fun_apply(fun2, [pid()], false) |> elem(1) |> equal?(dynamic(atom()))
 
-      assert fun_apply(fun2, [dynamic(integer())]) == {:ok, dynamic(atom())}
-      assert fun_apply(fun2, [dynamic(atom())]) == {:ok, dynamic()}
-      assert fun_apply(fun2, [dynamic(pid())]) |> elem(1) |> equal?(dynamic(atom()))
+      assert fun_apply(fun2, [dynamic(integer())], false) == {:ok, dynamic(atom())}
+      assert fun_apply(fun2, [dynamic(atom())], false) == {:ok, dynamic()}
+      assert fun_apply(fun2, [dynamic(pid())], false) |> elem(1) |> equal?(dynamic(atom()))
 
       # Function intersection with singleton atoms
       fun3 =
@@ -1879,7 +2116,7 @@ defmodule Module.Types.DescrTest do
           dynamic_fun([atom([:ok])], atom([:done]))
         )
 
-      assert fun_apply(fun3, [atom([:ok])]) == {:ok, dynamic(none())}
+      assert fun_apply(fun3, [atom([:ok])], false) == {:ok, dynamic(none())}
 
       # Testing the special case of uplifiting both the function and argument
       # when the function is purely dynamic
@@ -1890,13 +2127,13 @@ defmodule Module.Types.DescrTest do
         )
 
       # dynamic(int->int and bool->bool) applied to dynamic(int)
-      assert fun_apply(fun4, [dynamic(integer())]) == {:ok, dynamic(integer())}
+      assert fun_apply(fun4, [dynamic(integer())], false) == {:ok, dynamic(integer())}
 
       # float escapes the domain so the result is dynamic()
       arg = dynamic(opt_union(integer(), float()))
-      assert fun_apply(fun4, [arg]) == {:ok, dynamic()}
+      assert fun_apply(fun4, [arg], false) == {:ok, dynamic()}
 
-      assert fun_apply(dynamic(), [integer()]) == {:ok, dynamic()}
+      assert fun_apply(dynamic(), [integer()], false) == {:ok, dynamic()}
     end
 
     test "static and dynamic" do
@@ -1908,11 +2145,11 @@ defmodule Module.Types.DescrTest do
         )
 
       assert fun_arities
-             |> fun_apply([atom()])
+             |> fun_apply([atom()], false)
              |> elem(1)
              |> equal?(integer())
 
-      assert fun_arities |> fun_apply([integer(), float()]) == {:badarity, [1]}
+      assert fun_arities |> fun_apply([integer(), float()], false) == {:badarity, :positive, [1]}
 
       # Bad argument
       fun_args =
@@ -1921,20 +2158,25 @@ defmodule Module.Types.DescrTest do
           dynamic_fun([integer()], binary())
         )
 
-      assert fun_args |> fun_apply([atom()]) == {:ok, dynamic()}
-      assert fun_args |> fun_apply([integer()]) == {:badarg, [dynamic(atom())], false}
+      assert fun_args |> fun_apply([atom()], false) == {:ok, opt_union(integer(), dynamic())}
+      assert fun_args |> fun_apply([integer()], false) == {:badarg, [dynamic(atom())], false}
 
       # ((bool->bool) or dyn(int->int))
       # booleans work, but not integers
       fun_mixed_gdom = opt_union(fun([boolean()], boolean()), dynamic_fun([integer()], integer()))
-      assert fun_apply(fun_mixed_gdom, [boolean()]) == {:ok, dynamic()}
 
-      assert fun_apply(fun_mixed_gdom, [dynamic(boolean())]) ==
+      assert fun_apply(fun_mixed_gdom, [boolean()], false) ==
                {:ok, opt_union(dynamic(), boolean())}
 
-      assert fun_apply(fun_mixed_gdom, [integer()]) == {:badarg, [dynamic(boolean())], false}
+      assert fun_apply(fun_mixed_gdom, [dynamic(boolean())], false) == {:ok, dynamic()}
 
-      assert fun_apply(fun_mixed_gdom, [dynamic(integer())]) ==
+      assert fun_apply(fun_mixed_gdom, [dynamic(boolean())], true) ==
+               {:ok, opt_union(dynamic(), boolean())}
+
+      assert fun_apply(fun_mixed_gdom, [integer()], false) ==
+               {:badarg, [dynamic(boolean())], false}
+
+      assert fun_apply(fun_mixed_gdom, [dynamic(integer())], false) ==
                {:badarg, [dynamic(boolean())], false}
 
       # Badfun
@@ -1942,7 +2184,7 @@ defmodule Module.Types.DescrTest do
                fun([atom()], integer()),
                dynamic_fun([integer()], binary()) |> opt_intersection(none_fun(2))
              )
-             |> fun_apply([atom()])
+             |> fun_apply([atom()], false)
              |> elem(1)
              |> equal?(integer())
 
@@ -1950,7 +2192,7 @@ defmodule Module.Types.DescrTest do
                fun([atom()], integer()) |> opt_intersection(none_fun(2)),
                dynamic_fun([integer()], binary())
              )
-             |> fun_apply([integer()]) == {:ok, dynamic(binary())}
+             |> fun_apply([integer()], false) == {:ok, dynamic(binary())}
 
       # Applying (dynamic or int) -> bool to (dynamic and float).
       # The domain is
@@ -1958,15 +2200,17 @@ defmodule Module.Types.DescrTest do
       #                                  = int or dynamic and term = int or dynamic
 
       # The domain check dynamic and float <= int or dynamic succeeds.
-      # The static application (term -> bool) o float = bool is well-defined.
+      # The static application (term -> bool) o none = none, as the argument
+      # is purely dynamic. Using its upper bound in static mode, the static
+      # application (term -> bool) o float = bool is well-defined.
       # The dynamic application (int -> bool) o float is not well-defined (float not <: int),
       # but since it is dynamic it returns term wrapped in dynamic, which is dynamic.
-      # Result: bool or dynamic.
+      # Result: dynamic, or bool or dynamic in static mode.
       fun_type = fun([opt_union(dynamic(), integer())], boolean())
       arg = dynamic(float())
 
-      # Application yields bool or dynamic
-      assert {:ok, result} = fun_apply(fun_type, [arg])
+      assert fun_apply(fun_type, [arg], false) == {:ok, dynamic()}
+      assert {:ok, result} = fun_apply(fun_type, [arg], true)
       assert equal?(opt_union(boolean(), dynamic()), result)
     end
   end
@@ -2310,6 +2554,11 @@ defmodule Module.Types.DescrTest do
 
       assert tuple_fetch(opt_union(dynamic(), open_tuple([atom()])), 0) ==
                {true, opt_union(atom(), dynamic())}
+
+      # Empty static literals are ignored
+      d = dynamic(open_tuple([term(), term(), term(), term()]))
+      assert tuple_fetch(opt_union(d, tuple([none(), integer()])), 3) == tuple_fetch(d, 3)
+      assert tuple_fetch(opt_union(d, tuple([none(), integer()])), 1) == tuple_fetch(d, 1)
     end
 
     test "tuple_delete_at" do
@@ -2517,6 +2766,11 @@ defmodule Module.Types.DescrTest do
              |> equal?(tuple_insert_at(tuple([dynamic()]), 1, atom([:x])))
     end
 
+    test "tuple_insert_at with empty literals" do
+      t = opt_union(tuple([none()]), tuple([atom(), atom()]))
+      assert equal?(tuple_insert_at(t, 2, integer()), tuple([atom(), atom(), integer()]))
+    end
+
     test "tuple_replace_at" do
       assert tuple_replace_at(tuple([integer(), atom()]), 2, boolean()) == :badindex
       assert tuple_replace_at(tuple([integer(), atom()]), -1, boolean()) == :badindex
@@ -2658,6 +2912,15 @@ defmodule Module.Types.DescrTest do
       assert map_to_list(opt_union(open_map(), integer())) == :badmap
       assert map_to_list(none()) == :badmap
       assert map_to_list(dynamic()) == {:ok, dynamic(list(tuple([term(), term()])))}
+
+      # An empty static map is ignored in gradual types
+      empty =
+        opt_union(closed_map(b: {atom(), false}), empty_map())
+        |> opt_intersection(open_map(a: {integer(), false}))
+
+      assert empty?(empty)
+      assert {:ok, list} = map_to_list(opt_union(dynamic(), empty))
+      assert equal?(list, dynamic(list(tuple([term(), term()]))))
 
       # A non existent map type is refused
       assert open_map()
@@ -3145,6 +3408,14 @@ defmodule Module.Types.DescrTest do
 
     test "with dynamic" do
       assert map_get(dynamic(), term()) == {:ok, dynamic()}
+      assert map_get(dynamic(), atom([:a])) == {:ok, dynamic()}
+
+      # Equal dynamic types select no values at no keys
+      all = opt_union(opt_negation(open_map()), open_map())
+
+      for type <- [dynamic(), dynamic(all), dynamic(open_map())] do
+        assert map_get(type, none()) == :error
+      end
     end
 
     test "with atom fall back" do
@@ -3546,7 +3817,17 @@ defmodule Module.Types.DescrTest do
 
       assert type == term()
 
-      assert equal?(descr, open_map(__struct__: {term(), false}))
+      # Some atom key holds the new value
+      not_integer = opt_negation(integer())
+
+      assert equal?(
+               descr,
+               opt_difference(
+                 open_map(__struct__: {term(), false}),
+                 open_map([{domain_key(:atom), not_integer}, __struct__: {not_integer, true}])
+               )
+             )
+
       assert errors == []
 
       # When precise dynamic keys are given, at least one must succeed
@@ -3711,12 +3992,22 @@ defmodule Module.Types.DescrTest do
 
       assert equal?(type, opt_union(binary(), pid()))
 
-      # Keys that may be any atom update all named keys at once
+      # Keys that may be any atom update all named keys at once,
+      # and some of them holds the new value
+      not_integer = opt_negation(integer())
+
       assert equal?(
                descr,
-               closed_map(
-                 key1: {opt_union(binary(), integer()), false},
-                 key2: {opt_union(pid(), integer()), false}
+               opt_difference(
+                 closed_map(
+                   key1: {opt_union(binary(), integer()), false},
+                   key2: {opt_union(pid(), integer()), false}
+                 ),
+                 open_map([
+                   {domain_key(:atom), not_integer},
+                   key1: {not_integer, true},
+                   key2: {not_integer, true}
+                 ])
                )
              )
 
@@ -3729,11 +4020,18 @@ defmodule Module.Types.DescrTest do
       assert equal?(type, opt_union(binary(), pid()))
 
       expected =
-        closed_map([
-          {domain_key(:atom), integer()},
-          key1: {opt_union(binary(), integer()), false},
-          key2: {opt_union(pid(), integer()), false}
-        ])
+        opt_difference(
+          closed_map([
+            {domain_key(:atom), integer()},
+            key1: {opt_union(binary(), integer()), false},
+            key2: {opt_union(pid(), integer()), false}
+          ]),
+          open_map([
+            {domain_key(:atom), not_integer},
+            key1: {not_integer, true},
+            key2: {not_integer, true}
+          ])
+        )
 
       assert equal?(descr, expected)
       assert errors == [baddomain: atom()]
@@ -3751,9 +4049,16 @@ defmodule Module.Types.DescrTest do
 
       assert equal?(
                descr,
-               closed_map(
-                 key1: {opt_union(binary(), integer()), false},
-                 key2: {opt_union(pid(), integer()), false}
+               opt_difference(
+                 closed_map(
+                   key1: {opt_union(binary(), integer()), false},
+                   key2: {opt_union(pid(), integer()), false}
+                 ),
+                 open_map([
+                   {domain_key(:atom), not_integer},
+                   key1: {not_integer, true},
+                   key2: {not_integer, true}
+                 ])
                )
              )
 
@@ -3838,13 +4143,23 @@ defmodule Module.Types.DescrTest do
 
       assert equal?(type, opt_union(binary(), pid()))
 
+      # Some atom key other than key1 holds the new value
+      not_integer = opt_negation(integer())
+
       assert equal?(
                descr,
-               closed_map([
-                 {domain_key(:atom), opt_union(pid(), integer())},
-                 key1: {binary(), false},
-                 key2: {opt_union(binary(), integer()), false}
-               ])
+               opt_difference(
+                 closed_map([
+                   {domain_key(:atom), opt_union(pid(), integer())},
+                   key1: {binary(), false},
+                   key2: {opt_union(binary(), integer()), false}
+                 ]),
+                 open_map([
+                   {domain_key(:atom), not_integer},
+                   key1: {term(), true},
+                   key2: {not_integer, true}
+                 ])
+               )
              )
 
       # Missing keys
@@ -3986,16 +4301,86 @@ defmodule Module.Types.DescrTest do
       refute subtype?(closed_map(a: {pid(), false}), left)
     end
 
-    test "pop preserves the remaining existence required by two negative literals" do
+    test "domain updates discard existence implied by several negative literals" do
       positive = closed_map([{domain_key(:binary), opt_union(atom(), pid())}])
 
+      # Some binary key holds an atom and some binary key holds a pid
       input =
         positive
         |> opt_difference(closed_map([{domain_key(:binary), atom()}]))
         |> opt_difference(closed_map([{domain_key(:binary), pid()}]))
 
+      # So there is still a key after popping one, but this is not tracked
       assert {_, result, []} = map_update(input, binary(), :delete, :reject, true)
-      assert equal?(result, opt_difference(positive, empty_map()))
+      assert equal?(result, positive)
+
+      # Updating other domains keeps them
+      assert {:ok, result} = map_put(input, integer(), pid())
+
+      assert equal?(
+               result,
+               closed_map([
+                 {domain_key(:binary), opt_union(atom(), pid())},
+                 {domain_key(:integer), pid()}
+               ])
+               |> opt_difference(
+                 closed_map([{domain_key(:binary), atom()}, {domain_key(:integer), pid()}])
+               )
+               |> opt_difference(
+                 closed_map([{domain_key(:binary), pid()}, {domain_key(:integer), pid()}])
+               )
+             )
+    end
+
+    test "domain updates keeping absent keys preserve non-empty maps" do
+      input =
+        closed_map([
+          {domain_key(:atom), atom([:x])},
+          {domain_key(:integer), atom([:x])},
+          {domain_key(:binary), atom([:x])},
+          a: {atom([:x]), true}
+        ])
+
+      non_empty = opt_difference(input, empty_map())
+
+      for key <- [
+            integer(),
+            opt_union(integer(), binary()),
+            atom(),
+            opt_difference(atom(), atom([:a])),
+            opt_union(atom(), integer())
+          ] do
+        assert {_, result, []} = map_update(input, key, atom([:y]), :keep, true)
+        assert subtype?(empty_map(), result)
+
+        assert {_, result, []} = map_update(non_empty, key, atom([:y]), :keep, true)
+        refute subtype?(empty_map(), result)
+        assert subtype?(non_empty, result)
+      end
+    end
+
+    test "domain updates keeping absent keys are monotone on keys" do
+      input =
+        opt_union(
+          closed_map(a: {integer(), false}),
+          opt_difference(closed_map([{domain_key(:integer), integer()}]), empty_map())
+        )
+
+      small_key = opt_union(opt_difference(atom(), atom([:a])), integer())
+      assert {_, small, _} = map_update(input, small_key, binary(), :keep, true)
+      assert {_, large, _} = map_update(input, term(), binary(), :keep, true)
+      assert subtype?(small, large)
+      refute subtype?(empty_map(), small)
+
+      # No atom key is present, so only integer keys are updated
+      assert {_, integer, _} = map_update(input, integer(), binary(), :keep, true)
+      assert equal?(small, integer)
+
+      # Deleting keys may give empty maps
+      for key <- [small_key, term()] do
+        assert {_, deleted, _} = map_update(input, key, :delete, :keep, true)
+        assert subtype?(empty_map(), deleted)
+      end
     end
   end
 
@@ -4023,6 +4408,122 @@ defmodule Module.Types.DescrTest do
         assert {:ok, result} = map_put(type, integer(), atom([:y]))
         refute empty?(opt_intersection(result, target))
       end
+    end
+
+    test "map_put_key and map_update with a negation without key" do
+      type = opt_difference(open_map(b: {atom(), false}), open_map(a: {integer(), false}))
+      target = opt_difference(open_map(b: {binary(), false}), open_map(a: {integer(), false}))
+
+      assert {:ok, put} = map_put_key(type, :b, binary())
+      assert equal?(put, target)
+
+      for mode <- [:keep, :reject, :force] do
+        assert {_, update, []} = map_update(type, atom([:b]), binary(), mode, true)
+        assert equal?(update, target)
+      end
+    end
+
+    test "map_put_key and map_update with only negations" do
+      # bare_difference keeps the line without a positive map
+      type = bare_difference(open_map(), open_map(c: {tuple([atom([:b])]), true}))
+      value = tuple([term()])
+
+      put_a =
+        opt_difference(
+          open_map(a: {value, false}),
+          open_map(a: {value, false}, c: {tuple([atom([:b])]), true})
+        )
+
+      put_c = open_map(c: {value, false})
+      keep_a = opt_intersection(type, open_map(a: {none(), true}))
+
+      assert {:ok, put} = map_put_key(type, :a, value)
+      assert equal?(put, put_a)
+
+      assert {_, update, []} = map_update(type, atom([:a, :c]), value, :force, true)
+      assert equal?(update, opt_union(put_a, put_c))
+
+      assert {_, update, [badkey: :a]} = map_update(type, atom([:a, :c]), value, :keep, true)
+      assert equal?(update, opt_union(opt_union(put_a, put_c), keep_a))
+    end
+
+    test "map_put and map_update with atom keys and negations on named keys" do
+      type = open_map(a: {none(), true})
+      cover = opt_union(type, closed_map([{domain_key(:atom), term()}]))
+
+      # The same type with a line where `a` is only unset because of a negative
+      negated = opt_intersection(cover, opt_negation(opt_difference(cover, type)))
+      assert equal?(type, negated)
+
+      assert {:ok, put} = map_put(type, atom(), atom([:new]))
+      assert {:ok, negated_put} = map_put(negated, atom(), atom([:new]))
+      assert equal?(put, negated_put)
+
+      assert {_, delete, []} = map_update(type, atom(), :delete, :keep, true)
+      assert {_, negated_delete, []} = map_update(negated, atom(), :delete, :keep, true)
+      assert equal?(delete, negated_delete)
+      refute subtype?(closed_map(a: {atom([:old]), false}), negated_delete)
+    end
+
+    test "map_put with atom keys and negations relating named keys" do
+      xy = atom([:x, :y])
+
+      # The same type with negations relating `a` and `b`, and as a union
+      negated =
+        open_map(a: {xy, false}, b: {xy, false})
+        |> opt_difference(open_map(a: {atom([:x]), false}, b: {atom([:x]), false}))
+        |> opt_difference(open_map(a: {atom([:y]), false}, b: {atom([:y]), false}))
+
+      union =
+        opt_union(
+          open_map(a: {atom([:x]), false}, b: {atom([:y]), false}),
+          open_map(a: {atom([:y]), false}, b: {atom([:x]), false})
+        )
+
+      assert equal?(negated, union)
+
+      for key <- [atom(), opt_difference(atom(), atom([:c]))] do
+        assert {:ok, negated_put} = map_put(negated, key, binary())
+        assert {:ok, union_put} = map_put(union, key, binary())
+        assert equal?(negated_put, union_put)
+      end
+
+      # Keys outside of the key type keep their values
+      negated =
+        open_map(a: {xy, false}, b: {xy, false})
+        |> opt_difference(open_map(a: {atom([:x]), false}, b: {atom([:x]), false}))
+        |> opt_difference(open_map(a: {atom([:y]), false}, b: {atom([:x]), false}))
+
+      assert {:ok, put} = map_put(negated, opt_difference(atom(), atom([:b])), binary())
+      assert map_get(put, atom([:b])) == {:ok, atom([:y])}
+    end
+
+    test "map_put with atom and other keys updates them separately" do
+      type =
+        opt_union(
+          closed_map([{domain_key(:integer), atom([:a])}, x: {integer(), false}]),
+          closed_map([{domain_key(:integer), atom([:b])}, y: {binary(), false}])
+        )
+
+      # The integer domain keeps its relation to the named keys
+      assert {:ok, integer_put} = map_put(type, integer(), pid())
+      assert {:ok, put} = map_put(type, opt_union(atom(), integer()), pid())
+      assert subtype?(integer_put, put)
+
+      refute subtype?(
+               closed_map([
+                 {domain_key(:integer), opt_union(atom([:a]), pid())},
+                 y: {binary(), false}
+               ]),
+               put
+             )
+    end
+
+    test "map_put with atom keys puts the value in some key" do
+      assert {:ok, put} = map_put(open_map(), atom(), binary())
+      assert subtype?(closed_map(a: {binary(), false}), put)
+      refute subtype?(closed_map(a: {integer(), false}), put)
+      refute subtype?(empty_map(), put)
     end
   end
 
@@ -4092,20 +4593,65 @@ defmodule Module.Types.DescrTest do
     end
 
     test "with dynamic/term as key-value" do
-      assert map_put(closed_map(key: {atom([:value]), false}), dynamic(), dynamic()) ==
-               {:ok, dynamic(opt_difference(open_map(), empty_map()))}
+      map = closed_map(key: {atom([:value]), false})
 
-      assert map_put(closed_map(key: {atom([:value]), false}), dynamic(), term()) ==
-               {:ok, opt_difference(open_map(), empty_map())}
+      # The result does not depend on how term() is written
+      assert {:ok, expected} = map_put(map, unfold(term()), unfold(term()))
+      assert {:ok, result} = map_put(map, term(), term())
+      assert equal?(result, expected)
 
-      assert map_put(closed_map(key: {atom([:value]), false}), term(), dynamic()) ==
-               {:ok, dynamic(opt_difference(open_map(), empty_map()))}
+      # The existing key is either updated or kept
+      assert subtype?(expected, open_map(key: {term(), false}))
 
-      assert map_put(closed_map(key: {atom([:value]), false}), term(), term()) ==
-               {:ok, opt_difference(open_map(), empty_map())}
+      for {map, key, value, expected} <- [
+            {map, dynamic(), dynamic(), dynamic(expected)},
+            {map, dynamic(), term(), expected},
+            {map, term(), dynamic(), dynamic(expected)},
+            {dynamic(map), term(), term(), dynamic(expected)}
+          ] do
+        assert {:ok, result} = map_put(map, key, value)
+        assert equal?(result, expected)
+      end
+    end
 
-      assert map_put(dynamic(closed_map(key: {atom([:value]), false})), term(), term()) ==
-               {:ok, dynamic(opt_difference(open_map(), empty_map()))}
+    test "with keys in any domain update all domains at once" do
+      domains = [
+        :atom,
+        :binary,
+        :bitstring_no_binary,
+        :float,
+        :fun,
+        :integer,
+        :list,
+        :map,
+        :pid,
+        :port,
+        :reference,
+        :tuple
+      ]
+
+      map = closed_map(a: {integer(), false})
+      assert {:ok, result} = map_put(map, term(), atom([:y]))
+
+      expected =
+        closed_map(
+          for(domain <- domains, do: {[domain], atom([:y])}) ++
+            [a: {opt_union(atom([:y]), integer()), false}]
+        )
+
+      assert equal?(result, expected)
+
+      # Results do not grow on chained puts
+      values = [atom([:y]), binary(), pid()]
+      put_all = fn map -> Enum.reduce(values, map, &elem(map_put(&2, term(), &1), 1)) end
+      once = put_all.(map)
+      assert equal?(put_all.(once), once)
+
+      # Smaller keys give smaller results
+      map = closed_map([{domain_key(:integer), atom([:x])}])
+      assert {:ok, small} = map_put(map, opt_union(atom(), integer()), atom([:y]))
+      assert {:ok, large} = map_put(map, term(), atom([:y]))
+      assert subtype?(small, large)
     end
 
     test "with term key can update an explicit atom key" do
@@ -4152,6 +4698,20 @@ defmodule Module.Types.DescrTest do
                     key4: {integer(), false}
                   )
                 )}
+    end
+
+    test "with gradual keys of negated atoms" do
+      key = opt_union(bare_difference(atom(), atom([:c])), dynamic(atom()))
+
+      {:ok, result} = map_put(empty_map(), key, integer())
+      assert subtype?(closed_map(c: {integer(), false}), upper_bound(result))
+
+      {_, result, _} = map_update(closed_map(c: {atom(), false}), key, integer(), :force, true)
+
+      assert equal?(
+               map_get(result, atom([:c])) |> elem(1),
+               opt_union(atom(), integer())
+             )
     end
 
     test "with domain keys" do
@@ -4224,13 +4784,23 @@ defmodule Module.Types.DescrTest do
 
       assert {:ok, result} = map_put(record_map, atom(), integer())
 
-      # Keys that may be any atom update all named keys at once
+      # Keys that may be any atom update all named keys at once,
+      # and some of them holds the new value
+      not_integer = opt_negation(integer())
+
       expected =
-        closed_map([
-          {domain_key(:atom), integer()},
-          key1: {opt_union(binary(), integer()), false},
-          key2: {opt_union(binary(), integer()), false}
-        ])
+        opt_difference(
+          closed_map([
+            {domain_key(:atom), integer()},
+            key1: {opt_union(binary(), integer()), false},
+            key2: {opt_union(binary(), integer()), false}
+          ]),
+          open_map([
+            {domain_key(:atom), not_integer},
+            key1: {not_integer, true},
+            key2: {not_integer, true}
+          ])
+        )
 
       assert equal?(result, expected)
     end
@@ -4283,12 +4853,22 @@ defmodule Module.Types.DescrTest do
       assert {:ok, result} =
                map_put(record_map, opt_difference(atom(), atom([:key1])), integer())
 
+      # Some atom key other than key1 holds the new value
+      not_integer = opt_negation(integer())
+
       expected =
-        closed_map([
-          {domain_key(:atom), integer()},
-          key1: {binary(), false},
-          key2: {opt_union(binary(), integer()), false}
-        ])
+        opt_difference(
+          closed_map([
+            {domain_key(:atom), integer()},
+            key1: {binary(), false},
+            key2: {opt_union(binary(), integer()), false}
+          ]),
+          open_map([
+            {domain_key(:atom), not_integer},
+            key1: {term(), true},
+            key2: {not_integer, true}
+          ])
+        )
 
       assert equal?(result, expected)
 
@@ -4302,11 +4882,18 @@ defmodule Module.Types.DescrTest do
                map_put(map_with_atom_domain, opt_difference(atom(), atom([:key1])), integer())
 
       expected =
-        closed_map([
-          {domain_key(:atom), opt_union(integer(), pid())},
-          key1: {binary(), false},
-          key2: {opt_union(binary(), integer()), false}
-        ])
+        opt_difference(
+          closed_map([
+            {domain_key(:atom), opt_union(integer(), pid())},
+            key1: {binary(), false},
+            key2: {opt_union(binary(), integer()), false}
+          ]),
+          open_map([
+            {domain_key(:atom), not_integer},
+            key1: {term(), true},
+            key2: {not_integer, true}
+          ])
+        )
 
       assert equal?(result, expected)
     end
@@ -4487,11 +5074,119 @@ defmodule Module.Types.DescrTest do
         assert map_put(empty, atom(), value) == :badmap
       end
     end
+
+    test "map_put and map_update with gradual values on types that may not be maps" do
+      all = opt_union(opt_negation(open_map()), open_map())
+      assert equal?(all, term())
+
+      for map <- [opt_union(integer(), open_map()), term(), all],
+          value <- [atom(), dynamic()] do
+        assert map_put(map, atom([:a]), value) == :badmap
+        assert map_update(map, atom([:a]), value, :force, true) == :badmap
+      end
+
+      # A gradual map type remains accepted
+      map = opt_union(dynamic(integer()), open_map())
+      assert {:ok, _} = map_put(map, atom([:a]), dynamic())
+    end
   end
 
   describe "disjoint" do
     test "map" do
       refute disjoint?(open_map(), open_map(a: {integer(), false}))
+    end
+
+    test "map unions and negations" do
+      a_int = open_map(a: {integer(), false})
+      a_atom = open_map(a: {atom(), false})
+      b_int = open_map(b: {integer(), false})
+      struct = closed_map(__struct__: {atom([Foo]), false}, a: {term(), false})
+
+      types = [
+        a_int,
+        a_atom,
+        b_int,
+        struct,
+        bare_union(a_int, b_int),
+        bare_union(a_atom, struct),
+        bare_difference(open_map(), a_int),
+        bare_difference(bare_union(a_int, b_int), a_atom),
+        bare_difference(struct, a_int),
+        # Nested maps are checked when computing field disjointness
+        open_map(c: {bare_union(a_int, b_int), false}),
+        open_map(c: {bare_difference(open_map(), a_int), false}),
+        closed_map(c: {bare_union(a_atom, struct), false})
+      ]
+
+      for left <- types, right <- types do
+        assert disjoint?(left, right) == empty?(bare_intersection(left, right)),
+               "expected disjoint?(#{to_quoted_string(left)}, #{to_quoted_string(right)}) " <>
+                 "to match emptiness of their intersection"
+      end
+
+      assert disjoint?(a_int, a_atom)
+      assert disjoint?(struct, b_int)
+      assert disjoint?(bare_union(struct, a_atom), bare_difference(b_int, a_atom))
+      refute disjoint?(bare_union(a_int, struct), a_atom)
+      refute disjoint?(bare_union(a_int, b_int), a_atom)
+      assert disjoint?(bare_difference(bare_union(a_int, b_int), b_int), a_atom)
+    end
+
+    test "tuple unions and negations" do
+      int_atom = tuple([integer(), atom()])
+      atom_int = tuple([atom(), integer()])
+      open_int = open_tuple([integer()])
+      open_atom = open_tuple([atom()])
+
+      types = [
+        int_atom,
+        atom_int,
+        open_int,
+        open_atom,
+        bare_union(int_atom, atom_int),
+        bare_difference(open_int, int_atom),
+        bare_difference(bare_union(open_int, open_atom), atom_int),
+        tuple([bare_union(int_atom, open_atom)]),
+        tuple([bare_difference(open_int, int_atom)])
+      ]
+
+      for left <- types, right <- types do
+        assert disjoint?(left, right) == empty?(bare_intersection(left, right)),
+               "expected disjoint?(#{to_quoted_string(left)}, #{to_quoted_string(right)}) " <>
+                 "to match emptiness of their intersection"
+      end
+
+      assert disjoint?(int_atom, atom_int)
+      assert disjoint?(bare_difference(open_int, int_atom), int_atom)
+      refute disjoint?(bare_difference(open_int, int_atom), open_int)
+    end
+
+    test "list unions and negations" do
+      ints = non_empty_list(integer())
+      atoms = non_empty_list(atom())
+      improper = non_empty_list(integer(), atom())
+
+      types = [
+        ints,
+        atoms,
+        improper,
+        list(term()),
+        bare_union(ints, atoms),
+        bare_union(ints, improper),
+        bare_difference(non_empty_list(term()), ints),
+        bare_difference(bare_union(ints, improper), ints),
+        non_empty_list(bare_union(ints, atoms)),
+        non_empty_list(bare_difference(non_empty_list(term()), ints))
+      ]
+
+      for left <- types, right <- types do
+        assert disjoint?(left, right) == empty?(bare_intersection(left, right)),
+               "expected disjoint?(#{to_quoted_string(left)}, #{to_quoted_string(right)}) " <>
+                 "to match emptiness of their intersection"
+      end
+
+      assert disjoint?(bare_difference(bare_union(ints, improper), ints), ints)
+      refute disjoint?(bare_difference(non_empty_list(term()), ints), atoms)
     end
   end
 
@@ -5117,6 +5812,16 @@ defmodule Module.Types.DescrTest do
 
       assert closed_map([{domain_key(:integer), none()}, float: {float(), false}])
              |> to_quoted_string() == "%{integer() => not_set(), float: float()}"
+
+      # Domains with any value are written as ...
+      assert open_map([{domain_key(:integer), integer()}])
+             |> to_quoted_string() == "%{..., integer() => integer()}"
+
+      assert open_map([{domain_key(:atom), integer()}, a: {binary(), true}])
+             |> to_quoted_string() == "%{..., atom() => integer(), a: if_set(binary())}"
+
+      assert open_map([{domain_key(:integer), integer()}, a: {term(), true}, b: {binary(), true}])
+             |> to_quoted_string() == "%{..., integer() => integer(), b: if_set(binary())}"
     end
 
     test "map (negation)" do
